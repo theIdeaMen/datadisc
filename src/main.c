@@ -277,7 +277,7 @@ static const char *now_str(void) {
   return buf;
 }
 
-static int setup_flash(struct fs_mount_t *mnt)
+static int setup_flash(struct fs_mount_t *mnt, bool erase)
 {
 
   int rc = 0;
@@ -289,27 +289,24 @@ static int setup_flash(struct fs_mount_t *mnt)
   id = (uintptr_t)mnt->storage_dev;
 
   rc = flash_area_open(id, &pfa);
-  // LOG_INF("Area %u at 0x%x on %s for %u bytes\n",
-  //         id, (unsigned int)pfa->fa_off, pfa->fa_dev->name,
-  //         (unsigned int)pfa->fa_size);
-
   if (rc < 0)
   {
-    flash_area_close(pfa);
     return rc;
   }
 
-  // if (IS_ENABLED(CONFIG_APP_WIPE_STORAGE))
-  // {
-    // LOG_INF("Erasing flash area ... ");
-    rc = flash_area_erase(pfa, 0, pfa->fa_size);
-    // LOG_INF("%d\n", rc);
-  // }
-
-  if (rc < 0)
+  /*
+   * Only erase when asked to (ERASE state, or CONFIG_APP_WIPE_STORAGE at
+   * boot). Erasing the whole external flash takes a long time and would
+   * otherwise wipe every log on every boot.
+   */
+  if (erase)
   {
-    flash_area_close(pfa);
+    LOG_INF("Erasing flash area ...");
+    rc = flash_area_erase(pfa, 0, pfa->fa_size);
+    LOG_INF("Erase done: %d", rc);
   }
+
+  flash_area_close(pfa);
 #endif
   return rc;
 }
@@ -340,7 +337,7 @@ static int mount_app_fs(struct fs_mount_t *mnt) {
   return rc;
 }
 
-static void setup_disk(void)
+static void setup_disk(bool erase)
 {
 	struct fs_mount_t *mp = &fs_mnt;
 	struct fs_dir_t dir;
@@ -350,7 +347,7 @@ static void setup_disk(void)
 	fs_dir_t_init(&dir);
 
 	if (IS_ENABLED(CONFIG_DISK_DRIVER_FLASH)) {
-		rc = setup_flash(mp);
+		rc = setup_flash(mp, erase);
 		if (rc < 0) {
 			LOG_ERR("Failed to setup flash area");
 			return;
@@ -1304,7 +1301,7 @@ void main(void) {
   datadisc_bt_init();
 
   // Initialize USB and mass storage
-  setup_disk();
+  setup_disk(IS_ENABLED(CONFIG_APP_WIPE_STORAGE));
 
   k_msleep(2);
 
@@ -1367,7 +1364,13 @@ void main(void) {
         k_msleep(500);
 
         datadisc_state = ERASE;
-        setup_disk();
+
+        // Unmount before erasing so the file system is recreated cleanly
+        err = fs_unmount(&fs_mnt);
+        if (err < 0) {
+          LOG_WRN("Unmount before erase failed: %d", err);
+        }
+        setup_disk(true);
 
         err = usb_enable(NULL);
         if (err != 0) {
