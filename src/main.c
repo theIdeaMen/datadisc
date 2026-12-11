@@ -1074,7 +1074,6 @@ void spi_flash_thread(void *p1, void *p2, void *p3) {
   struct fs_mount_t *mp = &fs_mnt;
   struct fs_file_t file;
   unsigned int id = (uintptr_t)mp->storage_dev;
-  uint32_t log_start_time;
   int rc;
   uint16_t data_size = 0;
   uint8_t buffer[20];
@@ -1087,8 +1086,6 @@ void spi_flash_thread(void *p1, void *p2, void *p3) {
 
   while (1) {
 
-    log_start_time = k_uptime_get_32();
-  
     if (!mp->mnt_point) {
       LOG_ERR("FAIL: mount id %u at %s", id, (mp->mnt_point));
       return;
@@ -1144,6 +1141,11 @@ void spi_flash_thread(void *p1, void *p2, void *p3) {
         LOG_ERR("FAIL: write %s: %d\n", (latest_fname), rc);
         goto out;
       }
+      if (rc < data_item.length) {
+        // FAT returns a short write, not an error, when the volume is full
+        LOG_WRN("Storage full, stopping log");
+        goto out;
+      }
       data_size += data_item.length;
 
       if (data_size >= 4096) {
@@ -1157,10 +1159,6 @@ void spi_flash_thread(void *p1, void *p2, void *p3) {
 
       if (datadisc_state != LOG && k_msgq_num_used_get(&datalog_msgq) <= 0) {
         goto out;
-      }
-
-      if (k_uptime_get_32() - log_start_time > 15000) {
-        datadisc_state = IDLE;
       }
     }
 
