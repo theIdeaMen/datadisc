@@ -313,7 +313,7 @@ static inline float magnitude(const datalog_msgq_item_t *item) {
 
 float running_jerk(struct Comp_Data *data) {
   float jerk;
-  jerk = abs(data->now_magn - data->prev_magn) / ((float)(data->now_time - data->prev_time)/1000000.0f);
+  jerk = fabsf(data->now_magn - data->prev_magn) / ((float)(data->now_time - data->prev_time)/1000000.0f);
   data->prev_magn = data->now_magn;
   data->prev_time = data->now_time;
   return jerk;
