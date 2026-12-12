@@ -299,13 +299,21 @@ static void datadisc_bt_init() {
 *   Utility Functions
 *
 ****************************************************************/
+/*
+ * Single-precision version of sensor_value_to_double(): the FPU only does
+ * single precision, and samples are stored as float anyway.
+ */
+static inline float sensor_value_to_float(const struct sensor_value *val) {
+  return (float)val->val1 + (float)val->val2 / 1000000.0f;
+}
+
 static inline float magnitude(const datalog_msgq_item_t *item) {
   return sqrtf(item->data_x*item->data_x + item->data_y*item->data_y + item->data_z*item->data_z);
 }
 
 float running_jerk(struct Comp_Data *data) {
   float jerk;
-  jerk = abs(data->now_magn - data->prev_magn) / ((float)(data->now_time - data->prev_time)/1000000.0);
+  jerk = abs(data->now_magn - data->prev_magn) / ((float)(data->now_time - data->prev_time)/1000000.0f);
   data->prev_magn = data->now_magn;
   data->prev_time = data->now_time;
   return jerk;
@@ -781,9 +789,9 @@ void accel_alpha_drdy_thread(void *p1, void *p2, void *p3) {
       msgq_item.timestamp = uptime_get_us();
 
       sensor_channel_get(dev, SENSOR_CHAN_ACCEL_XYZ, acc_xyz);
-      msgq_item.data_x = (float)sensor_value_to_double(&acc_xyz[0]);
-      msgq_item.data_y = (float)sensor_value_to_double(&acc_xyz[1]);
-      msgq_item.data_z = (float)sensor_value_to_double(&acc_xyz[2]);
+      msgq_item.data_x = sensor_value_to_float(&acc_xyz[0]);
+      msgq_item.data_y = sensor_value_to_float(&acc_xyz[1]);
+      msgq_item.data_z = sensor_value_to_float(&acc_xyz[2]);
 
       jerk_help.now_magn = magnitude(&msgq_item);
       jerk_help.now_time = msgq_item.timestamp;
@@ -933,9 +941,9 @@ void accel_beta_drdy_thread(void *p1, void *p2, void *p3) {
       msgq_item.timestamp = uptime_get_us();
 
       sensor_channel_get(dev, SENSOR_CHAN_ACCEL_XYZ, acc_xyz);
-      msgq_item.data_x = (float)sensor_value_to_double(&acc_xyz[0]);
-      msgq_item.data_y = (float)sensor_value_to_double(&acc_xyz[1]);
-      msgq_item.data_z = (float)sensor_value_to_double(&acc_xyz[2]);
+      msgq_item.data_x = sensor_value_to_float(&acc_xyz[0]);
+      msgq_item.data_y = sensor_value_to_float(&acc_xyz[1]);
+      msgq_item.data_z = sensor_value_to_float(&acc_xyz[2]);
 
       jerk_help.now_magn = magnitude(&msgq_item);
       jerk_help.now_time = msgq_item.timestamp;
@@ -1077,9 +1085,9 @@ void magn_thread(void *p1, void *p2, void *p3) {
       msgq_item.timestamp = uptime_get_us();
 
       sensor_channel_get(dev, SENSOR_CHAN_MAGN_XYZ, magn_xyz);
-      msgq_item.data_x = (float)sensor_value_to_double(&magn_xyz[0]);
-      msgq_item.data_y = (float)sensor_value_to_double(&magn_xyz[1]);
-      msgq_item.data_z = (float)sensor_value_to_double(&magn_xyz[2]);
+      msgq_item.data_x = sensor_value_to_float(&magn_xyz[0]);
+      msgq_item.data_y = sensor_value_to_float(&magn_xyz[1]);
+      msgq_item.data_z = sensor_value_to_float(&magn_xyz[2]);
 
       /* send data to consumers */
       queue_sample(&msgq_item, SRC_MAGN);
