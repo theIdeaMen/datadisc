@@ -40,6 +40,8 @@
 #include <bluetooth/hci.h>
 #include <bluetooth/uuid.h>
 #include <bluetooth/services/bas.h>
+#include <bluetooth/crypto.h>
+#include <settings/settings.h>
 
 #include <mgmt/mcumgr/smp_bt.h>
 #include "os_mgmt/os_mgmt.h"
@@ -264,6 +266,138 @@ BT_CONN_CB_DEFINE(conn_callbacks) = {
 };
 
 
+/*
+ * Pairing
+ *
+ * The firmware update (SMP) service needs an authenticated, bonded link
+ * (CONFIG_MCUMGR_SMP_BT_AUTHEN). DataDisc has no display or buttons, so it
+ * pairs as a "display" device with a fixed 6-digit passkey: generated at
+ * random once per device, kept in settings, and written to PAIRING.TXT on
+ * the USB drive. Only someone with the device and a USB cable can read it.
+ */
+#define PAIRING_FILE_NAME "PAIRING.TXT"
+#define PASSKEY_MAX 999999U
+
+static uint32_t pairing_passkey = BT_PASSKEY_INVALID;
+
+static int datadisc_settings_set(const char *name, size_t len,
+                                 settings_read_cb read_cb, void *cb_arg) {
+  uint32_t value;
+
+  if (settings_name_steq(name, "passkey", NULL)) {
+    if (len != sizeof(value) || read_cb(cb_arg, &value, sizeof(value)) != sizeof(value)) {
+      return -EINVAL;
+    }
+    if (value <= PASSKEY_MAX) {
+      pairing_passkey = value;
+    }
+    return 0;
+  }
+
+  return -ENOENT;
+}
+
+SETTINGS_STATIC_HANDLER_DEFINE(datadisc, "datadisc", NULL,
+                               datadisc_settings_set, NULL, NULL);
+
+/* Use the stored passkey, or make and store one on first boot. */
+static int pairing_passkey_init(void) {
+  int err;
+
+  if (pairing_passkey > PASSKEY_MAX) {
+    uint32_t random;
+
+    err = bt_rand(&random, sizeof(random));
+    if (err) {
+      return err;
+    }
+    pairing_passkey = random % (PASSKEY_MAX + 1);
+
+    err = settings_save_one("datadisc/passkey", &pairing_passkey, sizeof(pairing_passkey));
+    if (err) {
+      LOG_ERR("Failed to save pairing passkey (err %d)", err);
+    }
+    LOG_INF("Generated a new pairing passkey");
+  }
+
+  return bt_passkey_set(pairing_passkey);
+}
+
+/* Write the passkey to the USB drive. Call with the file system mounted. */
+static void write_pairing_file(void) {
+  struct fs_file_t file;
+  char path[MAX_PATH_LEN];
+  char text[200];
+  int len;
+  int rc;
+
+  if (fs_mnt.mnt_point == NULL || pairing_passkey > PASSKEY_MAX) {
+    LOG_WRN("Can't write " PAIRING_FILE_NAME);
+    return;
+  }
+
+  snprintf(path, sizeof(path), "%s/" PAIRING_FILE_NAME, fs_mnt.mnt_point);
+  len = snprintf(text, sizeof(text),
+                 "DataDisc Bluetooth pairing passkey: %06u\r\n"
+                 "\r\n"
+                 "Enter it when your phone asks for a PIN or passkey\r\n"
+                 "to pair with \"" CONFIG_BT_DEVICE_NAME "\".\r\n",
+                 pairing_passkey);
+
+  fs_file_t_init(&file);
+  rc = fs_open(&file, path, FS_O_CREATE | FS_O_RDWR);
+  if (rc < 0) {
+    LOG_ERR("FAIL: open %s: %d", path, rc);
+    return;
+  }
+
+  rc = fs_truncate(&file, 0);
+  if (rc == 0) {
+    rc = fs_write(&file, text, len);
+  }
+  if (rc < 0) {
+    LOG_ERR("FAIL: write %s: %d", path, rc);
+  }
+
+  fs_close(&file);
+}
+
+static void auth_passkey_display(struct bt_conn *conn, unsigned int passkey) {
+  ARG_UNUSED(conn);
+  ARG_UNUSED(passkey);
+
+  // Not logged: the passkey is only given out through the USB drive
+  LOG_INF("Pairing: enter the passkey from " PAIRING_FILE_NAME " on the phone");
+}
+
+static void auth_cancel(struct bt_conn *conn) {
+  ARG_UNUSED(conn);
+
+  LOG_INF("Pairing cancelled");
+}
+
+static const struct bt_conn_auth_cb auth_cb = {
+  .passkey_display = auth_passkey_display,
+  .cancel = auth_cancel,
+};
+
+static void pairing_complete(struct bt_conn *conn, bool bonded) {
+  ARG_UNUSED(conn);
+
+  LOG_INF("Pairing complete (bonded: %d)", bonded);
+}
+
+static void pairing_failed(struct bt_conn *conn, enum bt_security_err reason) {
+  ARG_UNUSED(conn);
+
+  LOG_WRN("Pairing failed (reason %d)", reason);
+}
+
+static struct bt_conn_auth_info_cb auth_info_cb = {
+  .pairing_complete = pairing_complete,
+  .pairing_failed = pairing_failed,
+};
+
 static void datadisc_bt_init() {
   int err;
 
@@ -284,6 +418,27 @@ static void datadisc_bt_init() {
   }
 
   LOG_INF("Bluetooth initialized\n");
+
+  // Load bonds, the identity address and the pairing passkey
+  err = settings_load();
+  if (err) {
+    LOG_ERR("Failed to load settings (err %d)", err);
+  }
+
+  err = pairing_passkey_init();
+  if (err) {
+    LOG_ERR("Pairing passkey setup failed (err %d)", err);
+  }
+
+  err = bt_conn_auth_cb_register(&auth_cb);
+  if (err) {
+    LOG_ERR("Failed to register auth callbacks (err %d)", err);
+  }
+
+  err = bt_conn_auth_info_cb_register(&auth_info_cb);
+  if (err) {
+    LOG_ERR("Failed to register auth info callbacks (err %d)", err);
+  }
 
   err = bt_le_adv_start(BT_LE_ADV_CONN, ad, ARRAY_SIZE(ad), sd, ARRAY_SIZE(sd));
   if (err) {
@@ -1443,6 +1598,7 @@ static void erase_storage(void) {
     LOG_WRN("Unmount before erase failed: %d", err);
   }
   setup_disk(true);
+  write_pairing_file();
 
   err = usb_enable(NULL);
   if (err != 0) {
@@ -1471,6 +1627,7 @@ void main(void) {
 
   // Initialize USB and mass storage
   setup_disk(IS_ENABLED(CONFIG_APP_WIPE_STORAGE));
+  write_pairing_file();
 
   k_msleep(2);
 
