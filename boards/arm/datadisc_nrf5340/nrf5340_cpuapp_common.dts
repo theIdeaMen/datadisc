@@ -174,7 +174,11 @@
 		/* MX25U32 supports all readoc options */
 		readoc = "read4io";
 		quad-enable-requirements = "S1B6";
-		sck-frequency = <96000000>;
+		/*
+		 * 96 MHz reads back all zeros on this board (also in single-line
+		 * mode); 48 MHz quad reads and writes reliably.
+		 */
+		sck-frequency = <48000000>;
 		label = "MX25U32";
 		jedec-id = [c2 25 36];
 		size = <33554432>;
