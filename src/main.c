@@ -105,6 +105,9 @@ static void post_event(State_Event_Type type, Machine_State state) {
 /* Given by main() to start a log; the log writer waits on it. */
 K_SEM_DEFINE(log_start_sem, 0, 1);
 
+/* Given by set_state() so the LED thread updates its pattern at once. */
+K_SEM_DEFINE(led_wake_sem, 0, 1);
+
 static const char *const state_strings[] = {
     [IDLE]  = "IDLE",
     [INIT]  = "INIT",
@@ -552,23 +555,89 @@ K_THREAD_DEFINE(batt_check_id, STACKSIZE, batt_check_thread,
 /********************************************
  * LED Control
  ********************************************/
+/*
+ * To save power the LED thread only wakes when the LED level has to change,
+ * or when set_state() gives led_wake_sem. Blink patterns are tables of
+ * (level, duration) steps, and breathing uses a brightness table computed
+ * once at startup, so there is no floating-point math while running.
+ */
 static const struct pwm_dt_spec pwm_led0 = PWM_DT_SPEC_GET(DT_ALIAS(pwm_led0));
 
-#define MAX_BRIGHTNESS 75
-
-#define FADE_DELAY 8
+#define MAX_BRIGHTNESS 75  /* percent */
 
 #define MIN_PERIOD_USEC (USEC_PER_SEC / 64U)
-#define MAX_PERIOD_USEC USEC_PER_SEC
 
-#define M_E 2.71828182845904523536
-#define SCALING_CONST (MAX_BRIGHTNESS / (M_E - (1 / M_E)))
+struct led_step {
+  uint8_t level;  /* percent */
+  uint16_t ms;
+};
+
+/* IDLE: one dim, slow pulse every 5 s */
+static const struct led_step idle_pattern[] = {
+  {MAX_BRIGHTNESS / 3, 300}, {0, 4700},
+};
+
+/* LOG: three fast pulses every 600 ms */
+static const struct led_step log_pattern[] = {
+  {0, 200}, {MAX_BRIGHTNESS, 20}, {0, 80}, {MAX_BRIGHTNESS, 20},
+  {0, 80}, {MAX_BRIGHTNESS, 20}, {0, 180},
+};
+
+/* Breathing periods: one cycle of exp(sin(w*t)) with w = 10 and 3 rad/s */
+#define INIT_BREATHE_MS   628   /* fast breathe */
+#define ERASE_BREATHE_MS  2094  /* slow breathe */
+#define BREATHE_STEPS     64
+#define BREATHE_MIN_STEP_MS 20
+
+static uint8_t breathe_table[BREATHE_STEPS];
+
+static void breathe_table_init(void) {
+  const float e = 2.718281828f;
+
+  for (int i = 0; i < BREATHE_STEPS; i++) {
+    float x = 2.0f * 3.14159265f * i / BREATHE_STEPS;
+
+    breathe_table[i] = (uint8_t)((expf(sinf(x)) - 1.0f / e) *
+                                 MAX_BRIGHTNESS / (e - 1.0f / e));
+  }
+}
+
+/* Level of a repeating pattern at time now, and ms until it next changes. */
+static uint8_t pattern_level(const struct led_step *steps, size_t count,
+                             int64_t now, int32_t *wait_ms) {
+  uint32_t period = 0;
+  uint32_t pos;
+
+  for (size_t i = 0; i < count; i++) {
+    period += steps[i].ms;
+  }
+
+  pos = (uint32_t)(now % period);
+  for (size_t i = 0; i < count; i++) {
+    if (pos < steps[i].ms) {
+      *wait_ms = steps[i].ms - pos;
+      return steps[i].level;
+    }
+    pos -= steps[i].ms;
+  }
+
+  *wait_ms = period;
+  return 0;
+}
+
+static uint8_t breathe_level(uint32_t period_ms, int64_t now, int32_t *wait_ms) {
+  uint32_t index = (uint32_t)(now % period_ms) * BREATHE_STEPS / period_ms;
+
+  *wait_ms = MAX(BREATHE_MIN_STEP_MS, period_ms / BREATHE_STEPS);
+  return breathe_table[index];
+}
 
 void led_control_thread(void *p1, void *p2, void *p3) {
 
   int err;
-  uint16_t level = 0;
-  uint16_t time_now;
+  uint8_t level;
+  int last_level = -1;
+  int32_t wait_ms;  /* < 0: wait for the next state change */
 
   if (!device_is_ready(pwm_led0.dev))
   {
@@ -577,65 +646,52 @@ void led_control_thread(void *p1, void *p2, void *p3) {
     return;
   }
 
+  breathe_table_init();
+
   while (1) {
+    int64_t now = k_uptime_get();
 
     switch (get_state()) {
     case INIT:
-      // Fast breathe
-      level = (exp(sin(10.0*(k_uptime_get()/1000.0))) - (1.0 / M_E)) * SCALING_CONST;
-
+      level = breathe_level(INIT_BREATHE_MS, now, &wait_ms);
       break;
 
     case IDLE:
-      // One dim, slow pulse
-      time_now = (uint16_t)k_uptime_get();
-
-      if (time_now % 5000 < 300) {
-        level = MAX_BRIGHTNESS / 3;
-      }
-      else {
-        level = 0;
-      }
-
+      level = pattern_level(idle_pattern, ARRAY_SIZE(idle_pattern), now, &wait_ms);
       break;
 
     case LOG:
-      // Three fast pulses
-      time_now = (uint16_t)k_uptime_get();
-
-      if ((time_now % 200 < 20) ^ (time_now % 300 < 20)) {
-        level = MAX_BRIGHTNESS;
-      }
-      else {
-        level = 0;
-      }
-      
+      level = pattern_level(log_pattern, ARRAY_SIZE(log_pattern), now, &wait_ms);
       break;
 
     case ERASE:
-      // Slow breathe
-      level = (exp(sin(3.0*(k_uptime_get()/1000.0))) - (1.0 / M_E)) * SCALING_CONST;
-      
+      level = breathe_level(ERASE_BREATHE_MS, now, &wait_ms);
       break;
 
     case SLEEP:
       level = 0;
-      
+      wait_ms = -1;
       break;
 
-    default: // TODO: decide on times for other states
-      
+    default: // TODO: decide on patterns for other states
       level = MAX_BRIGHTNESS;
-
+      wait_ms = -1;
       break;
     }
 
-    err = pwm_set_dt(&pwm_led0, MIN_PERIOD_USEC, (MIN_PERIOD_USEC * level) / 100U);
-    if (err < 0) {
-      LOG_ERR("err=%d", err);
-      return;
+    // Only touch the PWM when the level changes. At 0 the driver stops the
+    // PWM peripheral.
+    if (level != last_level) {
+      err = pwm_set_dt(&pwm_led0, MIN_PERIOD_USEC, (MIN_PERIOD_USEC * level) / 100U);
+      if (err < 0) {
+        LOG_ERR("err=%d", err);
+        return;
+      }
+      last_level = level;
     }
-    k_msleep(10);
+
+    // Sleep until the level next changes, or until the state changes
+    k_sem_take(&led_wake_sem, wait_ms < 0 ? K_FOREVER : K_MSEC(wait_ms));
   }
 }
 
@@ -1356,6 +1412,7 @@ static void set_state(Machine_State new_state) {
   }
 
   atomic_set(&datadisc_state, new_state);
+  k_sem_give(&led_wake_sem);
   LOG_INF("State changed from %s to %s.\n",
           state_strings[old_state], state_strings[new_state]);
 }
