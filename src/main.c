@@ -27,6 +27,8 @@
 #include <fs/fs.h>
 #include <storage/flash_map.h>
 #include <usb/usb_device.h>
+#include <hal/nrf_usbreg.h>
+#include <dfu/mcuboot.h>
 
 #include <drivers/flash.h>
 #include <drivers/gpio.h>
@@ -87,6 +89,7 @@ typedef enum {
   EVT_LOG_CLOSED,  /* log writer has closed its file */
   EVT_ERASE,       /* shell "setstate erase" */
   EVT_SET_STATE,   /* shell: IDLE, or states with no special handling */
+  EVT_USB_POWER,   /* USB power appeared or went away */
 } State_Event_Type;
 
 typedef struct {
@@ -1580,6 +1583,21 @@ static void set_state(Machine_State new_state) {
           state_strings[old_state], state_strings[new_state]);
 }
 
+/* True when USB power (VBUS) is present, whether or not USB is enabled. */
+static bool usb_vbus_present(void) {
+  return nrf_usbreg_status_get(NRF_USBREGULATOR) & NRF_USBREG_STATUS_VBUSDETECT_MASK;
+}
+
+static void usb_status_cb(enum usb_dc_status_code status, const uint8_t *param) {
+  ARG_UNUSED(param);
+
+  if (status == USB_DC_CONNECTED || status == USB_DC_DISCONNECTED) {
+    // main() checks the actual VBUS state, so events from usb_disable()
+    // and usb_enable() during an erase don't count as a plug-in
+    post_event(EVT_USB_POWER, IDLE);
+  }
+}
+
 static void erase_storage(void) {
   int err;
 
@@ -1600,7 +1618,7 @@ static void erase_storage(void) {
   setup_disk(true);
   write_pairing_file();
 
-  err = usb_enable(NULL);
+  err = usb_enable(usb_status_cb);
   if (err != 0) {
     LOG_ERR("Failed to enable USB: %d", err);
   }
@@ -1617,6 +1635,7 @@ void main(void) {
   state_event_t evt;
   bool writer_busy = false;   // log writer has an open log
   bool start_pending = false; // start a new log once the writer is done
+  bool vbus_present;          // USB power, as last seen by main()
 
   k_mutex_lock(&init_mut, K_FOREVER);
 
@@ -1631,7 +1650,11 @@ void main(void) {
 
   k_msleep(2);
 
-  err = usb_enable(NULL);
+  // Already plugged in at boot (e.g. just came from MCUboot's USB update
+  // window): that is not a new plug-in, so don't reboot for it
+  vbus_present = usb_vbus_present();
+
+  err = usb_enable(usb_status_cb);
   if (err != 0) {
     // Keep running: logging works without USB
     LOG_ERR("Failed to enable USB: %d", err);
@@ -1643,6 +1666,18 @@ void main(void) {
   set_state(IDLE);
   k_condvar_broadcast(&init_cond);
   k_mutex_unlock(&init_mut);
+
+  // Images installed over USB or Bluetooth start as a test, and MCUboot
+  // rolls them back at the next reset unless confirmed. This one started,
+  // so keep it.
+  if (!boot_is_img_confirmed()) {
+    err = boot_write_img_confirmed();
+    if (err) {
+      LOG_ERR("Failed to confirm firmware image: %d", err);
+    } else {
+      LOG_INF("Confirmed new firmware image");
+    }
+  }
 
   // Main loop: handle state change requests one at a time
   while (1) {
@@ -1712,6 +1747,26 @@ void main(void) {
       }
       set_state((Machine_State)evt.state);
       break;
+
+    case EVT_USB_POWER: {
+      bool vbus_now = usb_vbus_present();
+      bool plugged_in = vbus_now && !vbus_present;
+
+      vbus_present = vbus_now;
+      if (!plugged_in) {
+        break;
+      }
+      if (get_state() != IDLE || writer_busy) {
+        LOG_INF("USB connected while busy: not rebooting for USB update");
+        break;
+      }
+      // MCUboot offers a USB firmware update for a few seconds after
+      // every reset, then starts this app again
+      LOG_INF("USB connected: rebooting so MCUboot can offer a USB update");
+      k_msleep(100);  // let the log message out
+      sys_reboot(SYS_REBOOT_COLD);
+      break;
+    }
 
     default:
       LOG_WRN("Unknown state event %d", evt.type);

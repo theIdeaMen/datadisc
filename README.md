@@ -52,3 +52,31 @@ Devices only learn the key when their bootloaders are flashed, so after
 creating or changing the key, flash `merged_domains.hex` once with a
 programmer. After that, updates over Bluetooth must be signed with the same
 key.
+
+## Firmware update over USB
+
+MCUboot appears as a USB firmware-update device ("DataDisc Updater",
+`2fe3:0100`) for 5 seconds after every reset, then starts the app. When you
+plug USB into an idle DataDisc, the app reboots so that window opens; while
+logging it doesn't, so plug in again after the log ends. The log drive appears
+about 5 seconds later than before.
+
+Updates must be signed with your key (see above), so this needs a board whose
+bootloader was flashed with this setup at least once, using a programmer.
+
+1. Install [dfu-util](https://dfu-util.sourceforge.net/). On Windows, the
+   updater also needs the WinUSB driver once: in
+   [Zadig](https://zadig.akeo.ie/), choose *Device → Create New Device*, enter
+   USB ID `2FE3` `0100`, select *WinUSB* and click *Install Driver*.
+2. Start the update, then plug in the DataDisc. `--wait` waits for it to appear:
+
+   ```bash
+   dfu-util --wait -d 2fe3:0100 -a 1 -D build/zephyr/app_update.bin
+   ```
+
+3. MCUboot checks the signature, installs the update and starts the new app,
+   which marks itself as good once it has started.
+
+For the network core (Bluetooth controller), use
+`build/zephyr/net_core_app_update.bin` the same way. Update one image per
+plug-in.
