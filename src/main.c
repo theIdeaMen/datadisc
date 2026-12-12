@@ -40,6 +40,8 @@
 #include <bluetooth/hci.h>
 #include <bluetooth/uuid.h>
 #include <bluetooth/services/bas.h>
+#include <bluetooth/crypto.h>
+#include <settings/settings.h>
 
 #include <mgmt/mcumgr/smp_bt.h>
 #include "os_mgmt/os_mgmt.h"
@@ -64,7 +66,49 @@ typedef enum {
   DUMP,
   SLEEP
 } Machine_State;
-volatile Machine_State datadisc_state = INIT;
+
+/*
+ * State machine
+ *
+ * Only the main thread changes datadisc_state (see main()). Other threads
+ * read it with get_state() and ask for a change with post_event(). main()
+ * handles events one at a time and decides which transitions are allowed,
+ * so threads cannot overwrite each other's changes.
+ */
+static atomic_t datadisc_state = ATOMIC_INIT(INIT);
+
+static inline Machine_State get_state(void) {
+  return (Machine_State)atomic_get(&datadisc_state);
+}
+
+typedef enum {
+  EVT_START_LOG,   /* double tap, or shell "setstate log" */
+  EVT_STOP_LOG,    /* idle detected, log time limit, or shell "setstate idle" */
+  EVT_LOG_CLOSED,  /* log writer has closed its file */
+  EVT_ERASE,       /* shell "setstate erase" */
+  EVT_SET_STATE,   /* shell: IDLE, or states with no special handling */
+} State_Event_Type;
+
+typedef struct {
+  uint8_t type;   /* State_Event_Type */
+  uint8_t state;  /* Machine_State, for EVT_SET_STATE */
+} __attribute__((aligned(4))) state_event_t;
+
+K_MSGQ_DEFINE(state_evt_msgq, sizeof(state_event_t), 16, 4);
+
+static void post_event(State_Event_Type type, Machine_State state) {
+  state_event_t evt = { .type = type, .state = state };
+
+  if (k_msgq_put(&state_evt_msgq, &evt, K_NO_WAIT) != 0) {
+    LOG_WRN("State event queue full, dropped event %d", type);
+  }
+}
+
+/* Given by main() to start a log; the log writer waits on it. */
+K_SEM_DEFINE(log_start_sem, 0, 1);
+
+/* Given by set_state() so the LED thread updates its pattern at once. */
+K_SEM_DEFINE(led_wake_sem, 0, 1);
 
 static const char *const state_strings[] = {
     [IDLE]  = "IDLE",
@@ -105,6 +149,25 @@ typedef struct {
 
 K_MSGQ_DEFINE(accel_msgq, sizeof(datalog_msgq_item_t), 500, 4);
 K_MSGQ_DEFINE(datalog_msgq, sizeof(datalog_msgq_item_t), 5000, 4);
+
+/*
+ * Samples dropped during the current log because the queues were full,
+ * per sensor. Reset when a log starts, reported when it closes.
+ */
+enum { SRC_ACCEL_ALPHA, SRC_ACCEL_BETA, SRC_MAGN, SRC_COUNT };
+static const char *const src_names[SRC_COUNT] = {"accel alpha", "accel beta", "magn"};
+static atomic_t dropped_samples[SRC_COUNT];
+
+/*
+ * Queue one sample for logging. Sensor threads must never block, so if the
+ * queue is full the new sample is dropped and counted; samples already
+ * queued are kept.
+ */
+static void queue_sample(const datalog_msgq_item_t *item, int source) {
+  if (k_msgq_put(&accel_msgq, item, K_NO_WAIT) != 0) {
+    atomic_inc(&dropped_samples[source]);
+  }
+}
 
 struct Comp_Data {
   float prev_magn;
@@ -203,6 +266,138 @@ BT_CONN_CB_DEFINE(conn_callbacks) = {
 };
 
 
+/*
+ * Pairing
+ *
+ * The firmware update (SMP) service needs an authenticated, bonded link
+ * (CONFIG_MCUMGR_SMP_BT_AUTHEN). DataDisc has no display or buttons, so it
+ * pairs as a "display" device with a fixed 6-digit passkey: generated at
+ * random once per device, kept in settings, and written to PAIRING.TXT on
+ * the USB drive. Only someone with the device and a USB cable can read it.
+ */
+#define PAIRING_FILE_NAME "PAIRING.TXT"
+#define PASSKEY_MAX 999999U
+
+static uint32_t pairing_passkey = BT_PASSKEY_INVALID;
+
+static int datadisc_settings_set(const char *name, size_t len,
+                                 settings_read_cb read_cb, void *cb_arg) {
+  uint32_t value;
+
+  if (settings_name_steq(name, "passkey", NULL)) {
+    if (len != sizeof(value) || read_cb(cb_arg, &value, sizeof(value)) != sizeof(value)) {
+      return -EINVAL;
+    }
+    if (value <= PASSKEY_MAX) {
+      pairing_passkey = value;
+    }
+    return 0;
+  }
+
+  return -ENOENT;
+}
+
+SETTINGS_STATIC_HANDLER_DEFINE(datadisc, "datadisc", NULL,
+                               datadisc_settings_set, NULL, NULL);
+
+/* Use the stored passkey, or make and store one on first boot. */
+static int pairing_passkey_init(void) {
+  int err;
+
+  if (pairing_passkey > PASSKEY_MAX) {
+    uint32_t random;
+
+    err = bt_rand(&random, sizeof(random));
+    if (err) {
+      return err;
+    }
+    pairing_passkey = random % (PASSKEY_MAX + 1);
+
+    err = settings_save_one("datadisc/passkey", &pairing_passkey, sizeof(pairing_passkey));
+    if (err) {
+      LOG_ERR("Failed to save pairing passkey (err %d)", err);
+    }
+    LOG_INF("Generated a new pairing passkey");
+  }
+
+  return bt_passkey_set(pairing_passkey);
+}
+
+/* Write the passkey to the USB drive. Call with the file system mounted. */
+static void write_pairing_file(void) {
+  struct fs_file_t file;
+  char path[MAX_PATH_LEN];
+  char text[200];
+  int len;
+  int rc;
+
+  if (fs_mnt.mnt_point == NULL || pairing_passkey > PASSKEY_MAX) {
+    LOG_WRN("Can't write " PAIRING_FILE_NAME);
+    return;
+  }
+
+  snprintf(path, sizeof(path), "%s/" PAIRING_FILE_NAME, fs_mnt.mnt_point);
+  len = snprintf(text, sizeof(text),
+                 "DataDisc Bluetooth pairing passkey: %06u\r\n"
+                 "\r\n"
+                 "Enter it when your phone asks for a PIN or passkey\r\n"
+                 "to pair with \"" CONFIG_BT_DEVICE_NAME "\".\r\n",
+                 pairing_passkey);
+
+  fs_file_t_init(&file);
+  rc = fs_open(&file, path, FS_O_CREATE | FS_O_RDWR);
+  if (rc < 0) {
+    LOG_ERR("FAIL: open %s: %d", path, rc);
+    return;
+  }
+
+  rc = fs_truncate(&file, 0);
+  if (rc == 0) {
+    rc = fs_write(&file, text, len);
+  }
+  if (rc < 0) {
+    LOG_ERR("FAIL: write %s: %d", path, rc);
+  }
+
+  fs_close(&file);
+}
+
+static void auth_passkey_display(struct bt_conn *conn, unsigned int passkey) {
+  ARG_UNUSED(conn);
+  ARG_UNUSED(passkey);
+
+  // Not logged: the passkey is only given out through the USB drive
+  LOG_INF("Pairing: enter the passkey from " PAIRING_FILE_NAME " on the phone");
+}
+
+static void auth_cancel(struct bt_conn *conn) {
+  ARG_UNUSED(conn);
+
+  LOG_INF("Pairing cancelled");
+}
+
+static const struct bt_conn_auth_cb auth_cb = {
+  .passkey_display = auth_passkey_display,
+  .cancel = auth_cancel,
+};
+
+static void pairing_complete(struct bt_conn *conn, bool bonded) {
+  ARG_UNUSED(conn);
+
+  LOG_INF("Pairing complete (bonded: %d)", bonded);
+}
+
+static void pairing_failed(struct bt_conn *conn, enum bt_security_err reason) {
+  ARG_UNUSED(conn);
+
+  LOG_WRN("Pairing failed (reason %d)", reason);
+}
+
+static struct bt_conn_auth_info_cb auth_info_cb = {
+  .pairing_complete = pairing_complete,
+  .pairing_failed = pairing_failed,
+};
+
 static void datadisc_bt_init() {
   int err;
 
@@ -224,6 +419,27 @@ static void datadisc_bt_init() {
 
   LOG_INF("Bluetooth initialized\n");
 
+  // Load bonds, the identity address and the pairing passkey
+  err = settings_load();
+  if (err) {
+    LOG_ERR("Failed to load settings (err %d)", err);
+  }
+
+  err = pairing_passkey_init();
+  if (err) {
+    LOG_ERR("Pairing passkey setup failed (err %d)", err);
+  }
+
+  err = bt_conn_auth_cb_register(&auth_cb);
+  if (err) {
+    LOG_ERR("Failed to register auth callbacks (err %d)", err);
+  }
+
+  err = bt_conn_auth_info_cb_register(&auth_info_cb);
+  if (err) {
+    LOG_ERR("Failed to register auth info callbacks (err %d)", err);
+  }
+
   err = bt_le_adv_start(BT_LE_ADV_CONN, ad, ARRAY_SIZE(ad), sd, ARRAY_SIZE(sd));
   if (err) {
     LOG_ERR("Advertising failed to start (err %d)\n", err);
@@ -238,13 +454,21 @@ static void datadisc_bt_init() {
 *   Utility Functions
 *
 ****************************************************************/
+/*
+ * Single-precision version of sensor_value_to_double(): the FPU only does
+ * single precision, and samples are stored as float anyway.
+ */
+static inline float sensor_value_to_float(const struct sensor_value *val) {
+  return (float)val->val1 + (float)val->val2 / 1000000.0f;
+}
+
 static inline float magnitude(const datalog_msgq_item_t *item) {
   return sqrtf(item->data_x*item->data_x + item->data_y*item->data_y + item->data_z*item->data_z);
 }
 
 float running_jerk(struct Comp_Data *data) {
   float jerk;
-  jerk = abs(data->now_magn - data->prev_magn) / ((float)(data->now_time - data->prev_time)/1000000.0);
+  jerk = fabsf(data->now_magn - data->prev_magn) / ((float)(data->now_time - data->prev_time)/1000000.0f);
   data->prev_magn = data->now_magn;
   data->prev_time = data->now_time;
   return jerk;
@@ -277,7 +501,7 @@ static const char *now_str(void) {
   return buf;
 }
 
-static int setup_flash(struct fs_mount_t *mnt)
+static int setup_flash(struct fs_mount_t *mnt, bool erase)
 {
 
   int rc = 0;
@@ -289,27 +513,24 @@ static int setup_flash(struct fs_mount_t *mnt)
   id = (uintptr_t)mnt->storage_dev;
 
   rc = flash_area_open(id, &pfa);
-  // LOG_INF("Area %u at 0x%x on %s for %u bytes\n",
-  //         id, (unsigned int)pfa->fa_off, pfa->fa_dev->name,
-  //         (unsigned int)pfa->fa_size);
-
   if (rc < 0)
   {
-    flash_area_close(pfa);
     return rc;
   }
 
-  // if (IS_ENABLED(CONFIG_APP_WIPE_STORAGE))
-  // {
-    // LOG_INF("Erasing flash area ... ");
-    rc = flash_area_erase(pfa, 0, pfa->fa_size);
-    // LOG_INF("%d\n", rc);
-  // }
-
-  if (rc < 0)
+  /*
+   * Only erase when asked to (ERASE state, or CONFIG_APP_WIPE_STORAGE at
+   * boot). Erasing the whole external flash takes a long time and would
+   * otherwise wipe every log on every boot.
+   */
+  if (erase)
   {
-    flash_area_close(pfa);
+    LOG_INF("Erasing flash area ...");
+    rc = flash_area_erase(pfa, 0, pfa->fa_size);
+    LOG_INF("Erase done: %d", rc);
   }
+
+  flash_area_close(pfa);
 #endif
   return rc;
 }
@@ -340,7 +561,7 @@ static int mount_app_fs(struct fs_mount_t *mnt) {
   return rc;
 }
 
-static void setup_disk(void)
+static void setup_disk(bool erase)
 {
 	struct fs_mount_t *mp = &fs_mnt;
 	struct fs_dir_t dir;
@@ -350,7 +571,7 @@ static void setup_disk(void)
 	fs_dir_t_init(&dir);
 
 	if (IS_ENABLED(CONFIG_DISK_DRIVER_FLASH)) {
-		rc = setup_flash(mp);
+		rc = setup_flash(mp, erase);
 		if (rc < 0) {
 			LOG_ERR("Failed to setup flash area");
 			return;
@@ -425,6 +646,17 @@ static void setup_disk(void)
 K_MUTEX_DEFINE(init_mut);
 K_CONDVAR_DEFINE(init_cond);
 
+/* Block until main() has finished initializing and left INIT. */
+static void wait_for_init(void) {
+  k_mutex_lock(&init_mut, K_FOREVER);
+
+  while (get_state() == INIT) {
+    k_condvar_wait(&init_cond, &init_mut, K_FOREVER);
+  }
+
+  k_mutex_unlock(&init_mut);
+}
+
 
 /********************************************
  * Battery check
@@ -438,7 +670,7 @@ void batt_check_thread(void *p1, void *p2, void *p3) {
   int batt_mV;
 
   while (1) {
-    switch (datadisc_state) {
+    switch (get_state()) {
     case LOG:
       off_time = 1700;
       break;
@@ -486,23 +718,89 @@ K_THREAD_DEFINE(batt_check_id, STACKSIZE, batt_check_thread,
 /********************************************
  * LED Control
  ********************************************/
+/*
+ * To save power the LED thread only wakes when the LED level has to change,
+ * or when set_state() gives led_wake_sem. Blink patterns are tables of
+ * (level, duration) steps, and breathing uses a brightness table computed
+ * once at startup, so there is no floating-point math while running.
+ */
 static const struct pwm_dt_spec pwm_led0 = PWM_DT_SPEC_GET(DT_ALIAS(pwm_led0));
 
-#define MAX_BRIGHTNESS 75
-
-#define FADE_DELAY 8
+#define MAX_BRIGHTNESS 75  /* percent */
 
 #define MIN_PERIOD_USEC (USEC_PER_SEC / 64U)
-#define MAX_PERIOD_USEC USEC_PER_SEC
 
-#define M_E 2.71828182845904523536
-#define SCALING_CONST (MAX_BRIGHTNESS / (M_E - (1 / M_E)))
+struct led_step {
+  uint8_t level;  /* percent */
+  uint16_t ms;
+};
+
+/* IDLE: one dim, slow pulse every 5 s */
+static const struct led_step idle_pattern[] = {
+  {MAX_BRIGHTNESS / 3, 300}, {0, 4700},
+};
+
+/* LOG: three fast pulses every 600 ms */
+static const struct led_step log_pattern[] = {
+  {0, 200}, {MAX_BRIGHTNESS, 20}, {0, 80}, {MAX_BRIGHTNESS, 20},
+  {0, 80}, {MAX_BRIGHTNESS, 20}, {0, 180},
+};
+
+/* Breathing periods: one cycle of exp(sin(w*t)) with w = 10 and 3 rad/s */
+#define INIT_BREATHE_MS   628   /* fast breathe */
+#define ERASE_BREATHE_MS  2094  /* slow breathe */
+#define BREATHE_STEPS     64
+#define BREATHE_MIN_STEP_MS 20
+
+static uint8_t breathe_table[BREATHE_STEPS];
+
+static void breathe_table_init(void) {
+  const float e = 2.718281828f;
+
+  for (int i = 0; i < BREATHE_STEPS; i++) {
+    float x = 2.0f * 3.14159265f * i / BREATHE_STEPS;
+
+    breathe_table[i] = (uint8_t)((expf(sinf(x)) - 1.0f / e) *
+                                 MAX_BRIGHTNESS / (e - 1.0f / e));
+  }
+}
+
+/* Level of a repeating pattern at time now, and ms until it next changes. */
+static uint8_t pattern_level(const struct led_step *steps, size_t count,
+                             int64_t now, int32_t *wait_ms) {
+  uint32_t period = 0;
+  uint32_t pos;
+
+  for (size_t i = 0; i < count; i++) {
+    period += steps[i].ms;
+  }
+
+  pos = (uint32_t)(now % period);
+  for (size_t i = 0; i < count; i++) {
+    if (pos < steps[i].ms) {
+      *wait_ms = steps[i].ms - pos;
+      return steps[i].level;
+    }
+    pos -= steps[i].ms;
+  }
+
+  *wait_ms = period;
+  return 0;
+}
+
+static uint8_t breathe_level(uint32_t period_ms, int64_t now, int32_t *wait_ms) {
+  uint32_t index = (uint32_t)(now % period_ms) * BREATHE_STEPS / period_ms;
+
+  *wait_ms = MAX(BREATHE_MIN_STEP_MS, period_ms / BREATHE_STEPS);
+  return breathe_table[index];
+}
 
 void led_control_thread(void *p1, void *p2, void *p3) {
 
   int err;
-  uint16_t level = 0;
-  uint16_t time_now;
+  uint8_t level;
+  int last_level = -1;
+  int32_t wait_ms;  /* < 0: wait for the next state change */
 
   if (!device_is_ready(pwm_led0.dev))
   {
@@ -511,65 +809,52 @@ void led_control_thread(void *p1, void *p2, void *p3) {
     return;
   }
 
+  breathe_table_init();
+
   while (1) {
+    int64_t now = k_uptime_get();
 
-    switch (datadisc_state) {
+    switch (get_state()) {
     case INIT:
-      // Fast breathe
-      level = (exp(sin(10.0*(k_uptime_get()/1000.0))) - (1.0 / M_E)) * SCALING_CONST;
-
+      level = breathe_level(INIT_BREATHE_MS, now, &wait_ms);
       break;
 
     case IDLE:
-      // One dim, slow pulse
-      time_now = (uint16_t)k_uptime_get();
-
-      if (time_now % 5000 < 300) {
-        level = MAX_BRIGHTNESS / 3;
-      }
-      else {
-        level = 0;
-      }
-
+      level = pattern_level(idle_pattern, ARRAY_SIZE(idle_pattern), now, &wait_ms);
       break;
 
     case LOG:
-      // Three fast pulses
-      time_now = (uint16_t)k_uptime_get();
-
-      if ((time_now % 200 < 20) ^ (time_now % 300 < 20)) {
-        level = MAX_BRIGHTNESS;
-      }
-      else {
-        level = 0;
-      }
-      
+      level = pattern_level(log_pattern, ARRAY_SIZE(log_pattern), now, &wait_ms);
       break;
 
     case ERASE:
-      // Slow breathe
-      level = (exp(sin(3.0*(k_uptime_get()/1000.0))) - (1.0 / M_E)) * SCALING_CONST;
-      
+      level = breathe_level(ERASE_BREATHE_MS, now, &wait_ms);
       break;
 
     case SLEEP:
       level = 0;
-      
+      wait_ms = -1;
       break;
 
-    default: // TODO: decide on times for other states
-      
+    default: // TODO: decide on patterns for other states
       level = MAX_BRIGHTNESS;
-
+      wait_ms = -1;
       break;
     }
 
-    err = pwm_set_dt(&pwm_led0, MIN_PERIOD_USEC, (MIN_PERIOD_USEC * level) / 100U);
-    if (err < 0) {
-      LOG_ERR("err=%d", err);
-      return;
+    // Only touch the PWM when the level changes. At 0 the driver stops the
+    // PWM peripheral.
+    if (level != last_level) {
+      err = pwm_set_dt(&pwm_led0, MIN_PERIOD_USEC, (MIN_PERIOD_USEC * level) / 100U);
+      if (err < 0) {
+        LOG_ERR("err=%d", err);
+        return;
+      }
+      last_level = level;
     }
-    k_msleep(10);
+
+    // Sleep until the level next changes, or until the state changes
+    k_sem_take(&led_wake_sem, wait_ms < 0 ? K_FOREVER : K_MSEC(wait_ms));
   }
 }
 
@@ -606,13 +891,7 @@ void accel_alpha_drdy_trigger_handler(const struct device *dev, const struct sen
 
 void accel_alpha_drdy_thread(void *p1, void *p2, void *p3) {
 
-  k_mutex_lock(&init_mut, K_FOREVER);
-
-  while (datadisc_state == INIT) {
-    k_condvar_wait(&init_cond, &init_mut, K_FOREVER);
-  }
-
-  k_mutex_unlock(&init_mut);
+  wait_for_init();
 
   const struct device *dev = device_get_binding(ACCEL_ALPHA_DEVICE);
   datalog_msgq_item_t msgq_item;
@@ -658,16 +937,16 @@ void accel_alpha_drdy_thread(void *p1, void *p2, void *p3) {
 
     k_sem_take(&sem_accel_alpha_drdy, K_FOREVER);
 
-    if (datadisc_state == LOG) {
+    if (get_state() == LOG) {
 
       sample_counter += 1;
 
       msgq_item.timestamp = uptime_get_us();
 
       sensor_channel_get(dev, SENSOR_CHAN_ACCEL_XYZ, acc_xyz);
-      msgq_item.data_x = (float)sensor_value_to_double(&acc_xyz[0]);
-      msgq_item.data_y = (float)sensor_value_to_double(&acc_xyz[1]);
-      msgq_item.data_z = (float)sensor_value_to_double(&acc_xyz[2]);
+      msgq_item.data_x = sensor_value_to_float(&acc_xyz[0]);
+      msgq_item.data_y = sensor_value_to_float(&acc_xyz[1]);
+      msgq_item.data_z = sensor_value_to_float(&acc_xyz[2]);
 
       jerk_help.now_magn = magnitude(&msgq_item);
       jerk_help.now_time = msgq_item.timestamp;
@@ -686,10 +965,7 @@ void accel_alpha_drdy_thread(void *p1, void *p2, void *p3) {
 
       /* send data to consumers */
       if (sample_counter % sample_mod == 0) {
-        while (k_msgq_put(&accel_msgq, &msgq_item, K_NO_WAIT) != 0) {
-          /* message queue is full: purge old data & try again */
-          k_msgq_purge(&accel_msgq);
-        }
+        queue_sample(&msgq_item, SRC_ACCEL_ALPHA);
       }
     }
   }
@@ -713,13 +989,7 @@ void accel_alpha_tap_trigger_handler(const struct device *dev, const struct sens
 
 void accel_alpha_tap_thread(void *p1, void *p2, void *p3) {
 
-  k_mutex_lock(&init_mut, K_FOREVER);
-
-  while (datadisc_state == INIT) {
-    k_condvar_wait(&init_cond, &init_mut, K_FOREVER);
-  }
-
-  k_mutex_unlock(&init_mut);
+  wait_for_init();
 
   const struct device *dev = device_get_binding(ACCEL_ALPHA_DEVICE);
 
@@ -750,7 +1020,7 @@ void accel_alpha_tap_thread(void *p1, void *p2, void *p3) {
 
     LOG_INF("Double Tap!\n");
 
-    datadisc_state = LOG;
+    post_event(EVT_START_LOG, LOG);
     k_msleep(250);
   }
 }
@@ -773,13 +1043,7 @@ void accel_beta_drdy_trigger_handler(const struct device *dev, const struct sens
 
 void accel_beta_drdy_thread(void *p1, void *p2, void *p3) {
 
-  k_mutex_lock(&init_mut, K_FOREVER);
-
-  while (datadisc_state == INIT) {
-    k_condvar_wait(&init_cond, &init_mut, K_FOREVER);
-  }
-
-  k_mutex_unlock(&init_mut);
+  wait_for_init();
 
   const struct device *dev = device_get_binding(ACCEL_BETA_DEVICE);
   datalog_msgq_item_t msgq_item;
@@ -825,16 +1089,16 @@ void accel_beta_drdy_thread(void *p1, void *p2, void *p3) {
 
     k_sem_take(&sem_accel_beta_drdy, K_FOREVER);
 
-    if (datadisc_state == LOG) {
+    if (get_state() == LOG) {
 
       sample_counter += 1;
 
       msgq_item.timestamp = uptime_get_us();
 
       sensor_channel_get(dev, SENSOR_CHAN_ACCEL_XYZ, acc_xyz);
-      msgq_item.data_x = (float)sensor_value_to_double(&acc_xyz[0]);
-      msgq_item.data_y = (float)sensor_value_to_double(&acc_xyz[1]);
-      msgq_item.data_z = (float)sensor_value_to_double(&acc_xyz[2]);
+      msgq_item.data_x = sensor_value_to_float(&acc_xyz[0]);
+      msgq_item.data_y = sensor_value_to_float(&acc_xyz[1]);
+      msgq_item.data_z = sensor_value_to_float(&acc_xyz[2]);
 
       jerk_help.now_magn = magnitude(&msgq_item);
       jerk_help.now_time = msgq_item.timestamp;
@@ -853,10 +1117,7 @@ void accel_beta_drdy_thread(void *p1, void *p2, void *p3) {
 
       /* send data to consumers */
       if (sample_counter % sample_mod == 0) {
-        while (k_msgq_put(&accel_msgq, &msgq_item, K_NO_WAIT) != 0) {
-          /* message queue is full: purge old data & try again */
-          k_msgq_purge(&accel_msgq);
-        }
+        queue_sample(&msgq_item, SRC_ACCEL_BETA);
       }
     }
   }
@@ -880,13 +1141,7 @@ void accel_beta_idle_trigger_handler(const struct device *dev, const struct sens
 
 void accel_beta_idle_thread(void *p1, void *p2, void *p3) {
 
-  k_mutex_lock(&init_mut, K_FOREVER);
-
-  while (datadisc_state == INIT) {
-    k_condvar_wait(&init_cond, &init_mut, K_FOREVER);
-  }
-
-  k_mutex_unlock(&init_mut);
+  wait_for_init();
 
   const struct device *dev = device_get_binding(ACCEL_BETA_DEVICE);
 
@@ -917,7 +1172,7 @@ void accel_beta_idle_thread(void *p1, void *p2, void *p3) {
 
     LOG_INF("Idle detected!\n");
 
-    datadisc_state = IDLE;
+    post_event(EVT_STOP_LOG, IDLE);
     k_msleep(250);
   }
 }
@@ -948,13 +1203,7 @@ void magn_trigger_handler(const struct device *dev, const struct sensor_trigger 
 
 void magn_thread(void *p1, void *p2, void *p3) {
 
-  k_mutex_lock(&init_mut, K_FOREVER);
-
-  while (datadisc_state == INIT) {
-    k_condvar_wait(&init_cond, &init_mut, K_FOREVER);
-  }
-
-  k_mutex_unlock(&init_mut);
+  wait_for_init();
 
   const struct device *dev = device_get_binding(MAGN_DEVICE);
   datalog_msgq_item_t msgq_item;
@@ -986,20 +1235,17 @@ void magn_thread(void *p1, void *p2, void *p3) {
 
     k_sem_take(&magn_sem, K_FOREVER);
 
-    if (datadisc_state == LOG) {
+    if (get_state() == LOG) {
       
       msgq_item.timestamp = uptime_get_us();
 
       sensor_channel_get(dev, SENSOR_CHAN_MAGN_XYZ, magn_xyz);
-      msgq_item.data_x = (float)sensor_value_to_double(&magn_xyz[0]);
-      msgq_item.data_y = (float)sensor_value_to_double(&magn_xyz[1]);
-      msgq_item.data_z = (float)sensor_value_to_double(&magn_xyz[2]);
+      msgq_item.data_x = sensor_value_to_float(&magn_xyz[0]);
+      msgq_item.data_y = sensor_value_to_float(&magn_xyz[1]);
+      msgq_item.data_z = sensor_value_to_float(&magn_xyz[2]);
 
       /* send data to consumers */
-      while (k_msgq_put(&accel_msgq, &msgq_item, K_NO_WAIT) != 0) {
-        /* message queue is full: purge old data & try again */
-        k_msgq_purge(&accel_msgq);
-      }
+      queue_sample(&msgq_item, SRC_MAGN);
     }
   }
 }
@@ -1011,21 +1257,12 @@ K_THREAD_DEFINE(magn_id, STACKSIZE, magn_thread,
 /********************************************
  * Thread for crunching data during runtime
  ********************************************/
-uint16_t temp_counter = 0;
-
 void runtime_compute_thread(void *p1, void *p2, void *p3) {
 
-  k_mutex_lock(&init_mut, K_FOREVER);
-
-  while (datadisc_state == INIT) {
-    k_condvar_wait(&init_cond, &init_mut, K_FOREVER);
-  }
-
-  k_mutex_unlock(&init_mut);
+  wait_for_init();
 
   datalog_msgq_item_t msgq_item;
   datalog_msgq_item_t data_item;
-  datalog_msgq_item_t throw_away_item;
 
   // TODO: Accel averaging, spin rate, etc.
   while (1) {
@@ -1050,15 +1287,13 @@ void runtime_compute_thread(void *p1, void *p2, void *p3) {
       break;
     }
 
-    if (k_msgq_num_free_get(&datalog_msgq) <= 0) {
-      temp_counter += 1;
-    }
-
-    /* Send the string to the FLASH write thread */
-    while (k_msgq_put(&datalog_msgq, &data_item, K_NO_WAIT) != 0) {
-      /* message queue is full: purge old data & try again */
-      k_msgq_get(&datalog_msgq, &throw_away_item, K_NO_WAIT);
-    }
+    /*
+     * Send to the FLASH write thread. If it has fallen behind, wait for room
+     * instead of discarding logged data: accel_msgq then fills and the
+     * sensor threads drop (and count) new samples. The writer purges this
+     * queue when a log ends, which releases this wait.
+     */
+    k_msgq_put(&datalog_msgq, &data_item, K_FOREVER);
   }
 }
 
@@ -1070,33 +1305,45 @@ K_THREAD_DEFINE(runtime_compute_id, STACKSIZE, runtime_compute_thread,
 /********************************************
  * Q-SPI FLASH
  ********************************************/
-    // Buffer created outside thread to avoid stack overflow
-
+/*
+ * Log writer. Waits for main() to give log_start_sem, writes one log, then
+ * posts EVT_LOG_CLOSED and waits for the next start. It never changes the
+ * state itself: to end a log early it posts EVT_STOP_LOG.
+ */
 void spi_flash_thread(void *p1, void *p2, void *p3) {
 
   struct fs_mount_t *mp = &fs_mnt;
   struct fs_file_t file;
-  unsigned int id = (uintptr_t)mp->storage_dev;
-  uint32_t log_start_time;
+  bool file_open;
+  bool stop_requested;
   int rc;
-  uint16_t data_size = 0;
+  uint16_t data_size;
+  int64_t log_start_ms;
   uint8_t buffer[20];
   uint8_t latest_fname[20];
   uint8_t oldest_fname[20];
   datalog_msgq_item_t data_item;
 
-  snprintf(latest_fname, sizeof(latest_fname), "%s/latest.ddl", mp->mnt_point);
-  snprintf(oldest_fname, sizeof(oldest_fname), "%s/oldest.ddl", mp->mnt_point);
-
   while (1) {
 
-    log_start_time = k_uptime_get_32();
-  
+    k_sem_take(&log_start_sem, K_FOREVER);
+
+    log_start_ms = k_uptime_get();
+    file_open = false;
+    stop_requested = false;
+    data_size = 0;
+    for (int i = 0; i < SRC_COUNT; i++) {
+      atomic_clear(&dropped_samples[i]);
+    }
+
     if (!mp->mnt_point) {
-      LOG_ERR("FAIL: mount id %u at %s", id, (mp->mnt_point));
-      return;
+      LOG_ERR("FAIL: no file system mounted");
+      goto out;
     }
     LOG_INF("%s mount\n", (mp->mnt_point));
+
+    snprintf(latest_fname, sizeof(latest_fname), "%s/latest.ddl", mp->mnt_point);
+    snprintf(oldest_fname, sizeof(oldest_fname), "%s/oldest.ddl", mp->mnt_point);
 
     // *.ddl = DataDiscLog file, binary list of numbers
     // delete oldest log
@@ -1118,6 +1365,7 @@ void spi_flash_thread(void *p1, void *p2, void *p3) {
       LOG_ERR("FAIL: open %s: %d\n", (latest_fname), rc);
       goto out;
     }
+    file_open = true;
 
     snprintf(buffer, 5, "DDL\n");
 
@@ -1135,60 +1383,79 @@ void spi_flash_thread(void *p1, void *p2, void *p3) {
 
     while (1) {
 
-      k_msgq_get(&datalog_msgq, &data_item, K_FOREVER);
+      // Wait with a timeout so the stop checks below still run when no
+      // samples arrive (e.g. the state left LOG while the queue was empty).
+      if (k_msgq_get(&datalog_msgq, &data_item, K_MSEC(100)) == 0) {
+        memcpy(buffer, &data_item.length, 1);
+        memcpy(buffer+1, &data_item.id, 1);
+        memcpy(buffer+2, &data_item.timestamp, sizeof(data_item.timestamp));
+        memcpy(buffer+2+sizeof(data_item.timestamp), &data_item.data_x, data_item.length - 6);
 
-      memcpy(buffer, &data_item.length, 1);
-      memcpy(buffer+1, &data_item.id, 1);
-      memcpy(buffer+2, &data_item.timestamp, sizeof(data_item.timestamp));
-      memcpy(buffer+2+sizeof(data_item.timestamp), &data_item.data_x, data_item.length - 6);
-
-      rc = fs_write(&file, buffer, data_item.length);
-      if (rc < 0) {
-        LOG_ERR("FAIL: write %s: %d\n", (latest_fname), rc);
-        goto out;
-      }
-      data_size += data_item.length;
-
-      if (data_size >= 4096) {
-        rc = fs_sync(&file);
+        rc = fs_write(&file, buffer, data_item.length);
         if (rc < 0) {
-          LOG_ERR("FAIL: sync %s: %d\n", (latest_fname), rc);
+          LOG_ERR("FAIL: write %s: %d\n", (latest_fname), rc);
           goto out;
         }
-        data_size = 0;
+        if (rc < data_item.length) {
+          // FAT returns a short write, not an error, when the volume is full
+          LOG_WRN("Storage full, stopping log");
+          goto out;
+        }
+        data_size += data_item.length;
+
+        if (data_size >= 4096) {
+          rc = fs_sync(&file);
+          if (rc < 0) {
+            LOG_ERR("FAIL: sync %s: %d\n", (latest_fname), rc);
+            goto out;
+          }
+          data_size = 0;
+        }
       }
 
-      if (datadisc_state != LOG && k_msgq_num_used_get(&datalog_msgq) <= 0) {
+      // Once main() has left LOG, no new samples are queued: finish when
+      // what is already queued in both queues has been written.
+      if (get_state() != LOG && k_msgq_num_used_get(&accel_msgq) == 0 &&
+          k_msgq_num_used_get(&datalog_msgq) == 0) {
         goto out;
       }
 
-      if (k_uptime_get_32() - log_start_time > 15000) {
-        datadisc_state = IDLE;
+      // Safety cutoff in case the idle interrupt never ends the log.
+      if (!stop_requested && CONFIG_APP_LOG_MAX_DURATION_SEC > 0 &&
+          k_uptime_get() - log_start_ms >=
+              (int64_t)CONFIG_APP_LOG_MAX_DURATION_SEC * MSEC_PER_SEC) {
+        LOG_WRN("Log reached %d s limit, stopping", CONFIG_APP_LOG_MAX_DURATION_SEC);
+        post_event(EVT_STOP_LOG, IDLE);
+        stop_requested = true;
       }
     }
 
   out:
-    datadisc_state = IDLE;
+    if (file_open) {
+      snprintf(buffer, 5, "EOF\n");
+      rc = fs_write(&file, buffer, strlen(buffer));
 
-    snprintf(buffer, 5, "EOF\n");
-
-    rc = fs_write(&file, buffer, strlen(buffer));
-
-    rc = fs_close(&file);
-    LOG_INF("%s close: %d\n", (latest_fname), rc);
+      rc = fs_close(&file);
+      LOG_INF("%s close: %d\n", (latest_fname), rc);
+    }
 
     k_msgq_purge(&accel_msgq);
     k_msgq_purge(&datalog_msgq);
 
-    k_thread_suspend(k_current_get());
+    for (int i = 0; i < SRC_COUNT; i++) {
+      atomic_val_t dropped = atomic_get(&dropped_samples[i]);
+
+      if (dropped > 0) {
+        LOG_WRN("Dropped %ld %s samples (queue full)", (long)dropped, src_names[i]);
+      }
+    }
+
+    post_event(EVT_LOG_CLOSED, IDLE);
   }
 }
 
-//K_THREAD_DEFINE(spi_flash_id, STACKSIZE, spi_flash_thread,
-//    NULL, NULL, NULL, PRIORITY+2, 0, TDELAY);
-K_THREAD_STACK_DEFINE(spi_flash_stack_area, STACKSIZE);
-struct k_thread spi_flash_thread_data;
-k_tid_t spi_flash_tid = NULL;
+K_THREAD_DEFINE(spi_flash_id, STACKSIZE, spi_flash_thread,
+    NULL, NULL, NULL, PRIORITY+2, 0, 0);
 
 
 /********************************************
@@ -1198,13 +1465,7 @@ k_tid_t spi_flash_tid = NULL;
 
 extern void uart_ctl_thread(void) {
 
-  k_mutex_lock(&init_mut, K_FOREVER);
-
-  while (datadisc_state == INIT) {
-    k_condvar_wait(&init_cond, &init_mut, K_FOREVER);
-  }
-
-  k_mutex_unlock(&init_mut);
+  wait_for_init();
 
   const struct device *dev;
   uint32_t dtr = 0;
@@ -1233,13 +1494,27 @@ K_THREAD_DEFINE(uart_ctl_id, STACKSIZE, uart_ctl_thread,
 static int setstate_cmd_handler(const struct shell *shell,
     size_t argc, char **argv, void *data) {
 
-  Machine_State prev_state = datadisc_state;
-  datadisc_state = (int)data;
+  Machine_State requested = (Machine_State)(uintptr_t)data;
 
-  shell_print(shell, "Previous State: %s\n"
-                     "New State     : %s\n",
-              state_strings[prev_state],
-              state_strings[datadisc_state]);
+  switch (requested) {
+  case LOG:
+    post_event(EVT_START_LOG, LOG);
+    break;
+  case IDLE:
+    post_event(EVT_SET_STATE, IDLE);
+    break;
+  case ERASE:
+    post_event(EVT_ERASE, ERASE);
+    break;
+  default:
+    post_event(EVT_SET_STATE, requested);
+    break;
+  }
+
+  shell_print(shell, "Current State  : %s\n"
+                     "Requested State: %s\n",
+              state_strings[get_state()],
+              state_strings[requested]);
 
   return 0;
 }
@@ -1291,10 +1566,57 @@ SHELL_CMD_REGISTER(reboot, NULL, "Reboot device", cmd_reboot);
 *   Main
 *
 ****************************************************************/
+/* Only called from main(): the one place datadisc_state changes. */
+static void set_state(Machine_State new_state) {
+  Machine_State old_state = get_state();
+
+  if (new_state == old_state) {
+    return;
+  }
+
+  atomic_set(&datadisc_state, new_state);
+  k_sem_give(&led_wake_sem);
+  LOG_INF("State changed from %s to %s.\n",
+          state_strings[old_state], state_strings[new_state]);
+}
+
+static void erase_storage(void) {
+  int err;
+
+  set_state(ERASE);
+
+  // Make sure the host is not using the drive while it is erased
+  err = usb_disable();
+  if (err != 0) {
+    LOG_ERR("Failed to disable USB: %d", err);
+  }
+  k_msleep(500);
+
+  // Unmount before erasing so the file system is recreated cleanly
+  err = fs_unmount(&fs_mnt);
+  if (err < 0) {
+    LOG_WRN("Unmount before erase failed: %d", err);
+  }
+  setup_disk(true);
+  write_pairing_file();
+
+  err = usb_enable(NULL);
+  if (err != 0) {
+    LOG_ERR("Failed to enable USB: %d", err);
+  }
+
+  // Ignore anything requested while erasing, such as taps from handling
+  k_msgq_purge(&state_evt_msgq);
+
+  set_state(IDLE);
+}
+
 void main(void) {
 
   int err;
-  Machine_State prev_state = IDLE;
+  state_event_t evt;
+  bool writer_busy = false;   // log writer has an open log
+  bool start_pending = false; // start a new log once the writer is done
 
   k_mutex_lock(&init_mut, K_FOREVER);
 
@@ -1304,91 +1626,96 @@ void main(void) {
   datadisc_bt_init();
 
   // Initialize USB and mass storage
-  setup_disk();
+  setup_disk(IS_ENABLED(CONFIG_APP_WIPE_STORAGE));
+  write_pairing_file();
 
   k_msleep(2);
 
   err = usb_enable(NULL);
   if (err != 0) {
-    LOG_ERR("Failed to enable USB");
-    return;
+    // Keep running: logging works without USB
+    LOG_ERR("Failed to enable USB: %d", err);
+  } else {
+    LOG_INF("USB mass storage setup complete.\n");
   }
 
-  LOG_INF("USB mass storage setup complete.\n");
-
-  //dev = device_get_binding("GPIO_0");
-
-  // err = gpio_pin_configure(device_get_binding("GPIO_0"), 10, (GPIO_OUTPUT | GPIO_PULL_UP | GPIO_ACTIVE_LOW));
-  // if (err < 0) {
-  //   return;
-  // }
-
-  datadisc_state = IDLE;
-
-  k_condvar_signal(&init_cond);
+  // Leave INIT and wake every thread waiting in wait_for_init()
+  set_state(IDLE);
+  k_condvar_broadcast(&init_cond);
   k_mutex_unlock(&init_mut);
 
-
-  // Main loop
+  // Main loop: handle state change requests one at a time
   while (1) {
-    
-    /* State Changed */
-    if (datadisc_state != prev_state) {
-      LOG_INF("State changed to %s.\n", (state_strings[datadisc_state]));
-      prev_state = datadisc_state;
 
-      switch (datadisc_state) {
-      case IDLE:
-        LOG_INF("Buffer underflows during log: %d\n", temp_counter);
-        temp_counter = 0;
-        break;
+    k_msgq_get(&state_evt_msgq, &evt, K_FOREVER);
 
-      case LOG:
-        if (spi_flash_tid == NULL) {
-          spi_flash_tid = k_thread_create(&spi_flash_thread_data, spi_flash_stack_area,
-              K_THREAD_STACK_SIZEOF(spi_flash_stack_area),
-              spi_flash_thread,
-              NULL, NULL, NULL,
-              PRIORITY + 2, 0, K_NO_WAIT);
-        } else {
-          k_thread_resume(spi_flash_tid);
-        }
-        break;
-
-      case ERASE:
-        // Make sure no activity on FLASH bus
-        datadisc_state = IDLE;
-
-        err = usb_disable();
-        if (err != 0) {
-          LOG_ERR("Failed to disable USB");
-          return;
-        }
-        k_msleep(500);
-
-        datadisc_state = ERASE;
-        setup_disk();
-
-        err = usb_enable(NULL);
-        if (err != 0) {
-          LOG_ERR("Failed to enable USB");
-          return;
-        }
-
-        datadisc_state = IDLE;
-        break;
-
-      case DUMP:
-        break;
-
-      case SLEEP:
-        break;
-
-      default:
+    switch (evt.type) {
+    case EVT_START_LOG:
+      if (get_state() == LOG) {
         break;
       }
-    }
+      if (get_state() != IDLE) {
+        LOG_WRN("Can't start a log in state %s", state_strings[get_state()]);
+        break;
+      }
+      if (writer_busy) {
+        // Previous log is still being written out
+        start_pending = true;
+        break;
+      }
+      writer_busy = true;
+      set_state(LOG);
+      k_sem_give(&log_start_sem);
+      break;
 
-    k_msleep(100);
+    case EVT_STOP_LOG:
+      start_pending = false;
+      if (get_state() == LOG) {
+        // The writer drains its queue, closes the file and posts EVT_LOG_CLOSED
+        set_state(IDLE);
+      }
+      break;
+
+    case EVT_LOG_CLOSED:
+      writer_busy = false;
+      // The writer may stop on its own (storage full, write error)
+      if (get_state() == LOG) {
+        set_state(IDLE);
+      }
+      if (start_pending) {
+        start_pending = false;
+        post_event(EVT_START_LOG, LOG);
+      }
+      break;
+
+    case EVT_ERASE:
+      if (get_state() != IDLE || writer_busy) {
+        LOG_WRN("Can't erase while logging");
+        break;
+      }
+      erase_storage();
+      break;
+
+    case EVT_SET_STATE:
+      if (evt.state == IDLE) {
+        // Back to IDLE from anywhere main() is not busy in; ends a log
+        start_pending = false;
+        set_state(IDLE);
+        break;
+      }
+      // States with no special handling yet (DUMP, SLEEP), only from IDLE
+      if (get_state() != IDLE || writer_busy ||
+          (evt.state != DUMP && evt.state != SLEEP)) {
+        LOG_WRN("Can't change to %s from %s", state_strings[evt.state],
+                state_strings[get_state()]);
+        break;
+      }
+      set_state((Machine_State)evt.state);
+      break;
+
+    default:
+      LOG_WRN("Unknown state event %d", evt.type);
+      break;
+    }
   }
 }

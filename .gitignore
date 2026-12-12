@@ -1,1 +1,7 @@
 build*/
+
+__pycache__/
+
+# Firmware signing keys must never be committed
+keys/
+*.pem
