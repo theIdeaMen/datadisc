@@ -145,6 +145,25 @@ typedef struct {
 K_MSGQ_DEFINE(accel_msgq, sizeof(datalog_msgq_item_t), 500, 4);
 K_MSGQ_DEFINE(datalog_msgq, sizeof(datalog_msgq_item_t), 5000, 4);
 
+/*
+ * Samples dropped during the current log because the queues were full,
+ * per sensor. Reset when a log starts, reported when it closes.
+ */
+enum { SRC_ACCEL_ALPHA, SRC_ACCEL_BETA, SRC_MAGN, SRC_COUNT };
+static const char *const src_names[SRC_COUNT] = {"accel alpha", "accel beta", "magn"};
+static atomic_t dropped_samples[SRC_COUNT];
+
+/*
+ * Queue one sample for logging. Sensor threads must never block, so if the
+ * queue is full the new sample is dropped and counted; samples already
+ * queued are kept.
+ */
+static void queue_sample(const datalog_msgq_item_t *item, int source) {
+  if (k_msgq_put(&accel_msgq, item, K_NO_WAIT) != 0) {
+    atomic_inc(&dropped_samples[source]);
+  }
+}
+
 struct Comp_Data {
   float prev_magn;
   float now_magn;
@@ -727,10 +746,7 @@ void accel_alpha_drdy_thread(void *p1, void *p2, void *p3) {
 
       /* send data to consumers */
       if (sample_counter % sample_mod == 0) {
-        while (k_msgq_put(&accel_msgq, &msgq_item, K_NO_WAIT) != 0) {
-          /* message queue is full: purge old data & try again */
-          k_msgq_purge(&accel_msgq);
-        }
+        queue_sample(&msgq_item, SRC_ACCEL_ALPHA);
       }
     }
   }
@@ -882,10 +898,7 @@ void accel_beta_drdy_thread(void *p1, void *p2, void *p3) {
 
       /* send data to consumers */
       if (sample_counter % sample_mod == 0) {
-        while (k_msgq_put(&accel_msgq, &msgq_item, K_NO_WAIT) != 0) {
-          /* message queue is full: purge old data & try again */
-          k_msgq_purge(&accel_msgq);
-        }
+        queue_sample(&msgq_item, SRC_ACCEL_BETA);
       }
     }
   }
@@ -1013,10 +1026,7 @@ void magn_thread(void *p1, void *p2, void *p3) {
       msgq_item.data_z = (float)sensor_value_to_double(&magn_xyz[2]);
 
       /* send data to consumers */
-      while (k_msgq_put(&accel_msgq, &msgq_item, K_NO_WAIT) != 0) {
-        /* message queue is full: purge old data & try again */
-        k_msgq_purge(&accel_msgq);
-      }
+      queue_sample(&msgq_item, SRC_MAGN);
     }
   }
 }
@@ -1028,15 +1038,12 @@ K_THREAD_DEFINE(magn_id, STACKSIZE, magn_thread,
 /********************************************
  * Thread for crunching data during runtime
  ********************************************/
-uint16_t temp_counter = 0;
-
 void runtime_compute_thread(void *p1, void *p2, void *p3) {
 
   wait_for_init();
 
   datalog_msgq_item_t msgq_item;
   datalog_msgq_item_t data_item;
-  datalog_msgq_item_t throw_away_item;
 
   // TODO: Accel averaging, spin rate, etc.
   while (1) {
@@ -1061,15 +1068,13 @@ void runtime_compute_thread(void *p1, void *p2, void *p3) {
       break;
     }
 
-    if (k_msgq_num_free_get(&datalog_msgq) <= 0) {
-      temp_counter += 1;
-    }
-
-    /* Send the string to the FLASH write thread */
-    while (k_msgq_put(&datalog_msgq, &data_item, K_NO_WAIT) != 0) {
-      /* message queue is full: purge old data & try again */
-      k_msgq_get(&datalog_msgq, &throw_away_item, K_NO_WAIT);
-    }
+    /*
+     * Send to the FLASH write thread. If it has fallen behind, wait for room
+     * instead of discarding logged data: accel_msgq then fills and the
+     * sensor threads drop (and count) new samples. The writer purges this
+     * queue when a log ends, which releases this wait.
+     */
+    k_msgq_put(&datalog_msgq, &data_item, K_FOREVER);
   }
 }
 
@@ -1108,6 +1113,9 @@ void spi_flash_thread(void *p1, void *p2, void *p3) {
     file_open = false;
     stop_requested = false;
     data_size = 0;
+    for (int i = 0; i < SRC_COUNT; i++) {
+      atomic_clear(&dropped_samples[i]);
+    }
 
     if (!mp->mnt_point) {
       LOG_ERR("FAIL: no file system mounted");
@@ -1187,8 +1195,9 @@ void spi_flash_thread(void *p1, void *p2, void *p3) {
       }
 
       // Once main() has left LOG, no new samples are queued: finish when
-      // what is already queued has been written.
-      if (get_state() != LOG && k_msgq_num_used_get(&datalog_msgq) == 0) {
+      // what is already queued in both queues has been written.
+      if (get_state() != LOG && k_msgq_num_used_get(&accel_msgq) == 0 &&
+          k_msgq_num_used_get(&datalog_msgq) == 0) {
         goto out;
       }
 
@@ -1213,6 +1222,14 @@ void spi_flash_thread(void *p1, void *p2, void *p3) {
 
     k_msgq_purge(&accel_msgq);
     k_msgq_purge(&datalog_msgq);
+
+    for (int i = 0; i < SRC_COUNT; i++) {
+      atomic_val_t dropped = atomic_get(&dropped_samples[i]);
+
+      if (dropped > 0) {
+        LOG_WRN("Dropped %ld %s samples (queue full)", (long)dropped, src_names[i]);
+      }
+    }
 
     post_event(EVT_LOG_CLOSED, IDLE);
   }
@@ -1341,11 +1358,6 @@ static void set_state(Machine_State new_state) {
   atomic_set(&datadisc_state, new_state);
   LOG_INF("State changed from %s to %s.\n",
           state_strings[old_state], state_strings[new_state]);
-
-  if (old_state == LOG) {
-    LOG_INF("Buffer underflows during log: %d\n", temp_counter);
-    temp_counter = 0;
-  }
 }
 
 static void erase_storage(void) {
