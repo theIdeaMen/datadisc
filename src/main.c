@@ -1076,6 +1076,7 @@ void spi_flash_thread(void *p1, void *p2, void *p3) {
   unsigned int id = (uintptr_t)mp->storage_dev;
   int rc;
   uint16_t data_size = 0;
+  int64_t log_start_ms;
   uint8_t buffer[20];
   uint8_t latest_fname[20];
   uint8_t oldest_fname[20];
@@ -1085,6 +1086,8 @@ void spi_flash_thread(void *p1, void *p2, void *p3) {
   snprintf(oldest_fname, sizeof(oldest_fname), "%s/oldest.ddl", mp->mnt_point);
 
   while (1) {
+
+    log_start_ms = k_uptime_get();
 
     if (!mp->mnt_point) {
       LOG_ERR("FAIL: mount id %u at %s", id, (mp->mnt_point));
@@ -1129,36 +1132,48 @@ void spi_flash_thread(void *p1, void *p2, void *p3) {
 
     while (1) {
 
-      k_msgq_get(&datalog_msgq, &data_item, K_FOREVER);
+      // Wait with a timeout so the stop checks below still run when no
+      // samples arrive (e.g. the state left LOG while the queue was empty).
+      if (k_msgq_get(&datalog_msgq, &data_item, K_MSEC(100)) == 0) {
+        memcpy(buffer, &data_item.length, 1);
+        memcpy(buffer+1, &data_item.id, 1);
+        memcpy(buffer+2, &data_item.timestamp, sizeof(data_item.timestamp));
+        memcpy(buffer+2+sizeof(data_item.timestamp), &data_item.data_x, data_item.length - 6);
 
-      memcpy(buffer, &data_item.length, 1);
-      memcpy(buffer+1, &data_item.id, 1);
-      memcpy(buffer+2, &data_item.timestamp, sizeof(data_item.timestamp));
-      memcpy(buffer+2+sizeof(data_item.timestamp), &data_item.data_x, data_item.length - 6);
-
-      rc = fs_write(&file, buffer, data_item.length);
-      if (rc < 0) {
-        LOG_ERR("FAIL: write %s: %d\n", (latest_fname), rc);
-        goto out;
-      }
-      if (rc < data_item.length) {
-        // FAT returns a short write, not an error, when the volume is full
-        LOG_WRN("Storage full, stopping log");
-        goto out;
-      }
-      data_size += data_item.length;
-
-      if (data_size >= 4096) {
-        rc = fs_sync(&file);
+        rc = fs_write(&file, buffer, data_item.length);
         if (rc < 0) {
-          LOG_ERR("FAIL: sync %s: %d\n", (latest_fname), rc);
+          LOG_ERR("FAIL: write %s: %d\n", (latest_fname), rc);
           goto out;
         }
-        data_size = 0;
+        if (rc < data_item.length) {
+          // FAT returns a short write, not an error, when the volume is full
+          LOG_WRN("Storage full, stopping log");
+          goto out;
+        }
+        data_size += data_item.length;
+
+        if (data_size >= 4096) {
+          rc = fs_sync(&file);
+          if (rc < 0) {
+            LOG_ERR("FAIL: sync %s: %d\n", (latest_fname), rc);
+            goto out;
+          }
+          data_size = 0;
+        }
       }
 
       if (datadisc_state != LOG && k_msgq_num_used_get(&datalog_msgq) <= 0) {
         goto out;
+      }
+
+      // Safety cutoff in case the idle interrupt never ends the log.
+      // Switching to IDLE stops new samples; the queue drains, then the
+      // check above closes the file.
+      if (CONFIG_APP_LOG_MAX_DURATION_SEC > 0 && datadisc_state == LOG &&
+          k_uptime_get() - log_start_ms >=
+              (int64_t)CONFIG_APP_LOG_MAX_DURATION_SEC * MSEC_PER_SEC) {
+        LOG_WRN("Log reached %d s limit, stopping", CONFIG_APP_LOG_MAX_DURATION_SEC);
+        datadisc_state = IDLE;
       }
     }
 
