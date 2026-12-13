@@ -1,0 +1,11 @@
+identifier: datadisc_nrf5340/nrf5340/cpunet
+name: DataDisc-v2-nRF5340-network-MCU
+vendor: datadisc
+type: mcu
+arch: arm
+toolchain:
+  - zephyr
+ram: 64
+flash: 222
+supported:
+  - watchdog

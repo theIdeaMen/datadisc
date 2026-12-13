@@ -1,0 +1,6 @@
+board:
+  name: datadisc_nrf5340
+  full_name: DataDisc v2
+  vendor: datadisc
+  socs:
+    - name: nrf5340

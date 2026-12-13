@@ -8,11 +8,11 @@
 #define ZEPHYR_DRIVERS_SENSOR_BM1422_H_
 
 #include <zephyr/types.h>
-#include <device.h>
-#include <drivers/gpio.h>
-#include <drivers/i2c.h>
-#include <drivers/sensor.h>
-#include <sys/util.h>
+#include <zephyr/device.h>
+#include <zephyr/drivers/gpio.h>
+#include <zephyr/drivers/i2c.h>
+#include <zephyr/drivers/sensor.h>
+#include <zephyr/sys/util.h>
 
 /* BM1422 communication commands */
 #define BM1422_WRITE_REG           0x0A

@@ -1,0 +1,8 @@
+# DataDisc v2 nRF5340 board configuration
+
+# Copyright (c) 2020-2026 Griffin Adams
+# SPDX-License-Identifier: Apache-2.0
+
+config BOARD_DATADISC_NRF5340
+	select SOC_NRF5340_CPUAPP_QKAA if BOARD_DATADISC_NRF5340_NRF5340_CPUAPP
+	select SOC_NRF5340_CPUNET_QKAA if BOARD_DATADISC_NRF5340_NRF5340_CPUNET

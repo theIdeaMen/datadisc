@@ -7,12 +7,12 @@
 #define DT_DRV_COMPAT kionix_kx134_1211
 
 #include "kx134.h"
-#include <device.h>
-#include <drivers/gpio.h>
-#include <drivers/sensor.h>
-#include <kernel.h>
-#include <sys/util.h>
-#include <logging/log.h>
+#include <zephyr/device.h>
+#include <zephyr/drivers/gpio.h>
+#include <zephyr/drivers/sensor.h>
+#include <zephyr/kernel.h>
+#include <zephyr/sys/util.h>
+#include <zephyr/logging/log.h>
 
 LOG_MODULE_DECLARE(KX134, CONFIG_SENSOR_LOG_LEVEL);
 
@@ -200,7 +200,7 @@ int kx134_trigger_any_set(const struct device *dev,
     #endif /* CONFIG_KX134_DTRE */
   }
 
-  if (trig->type == KX134_SENSOR_TRIG_IDLE) {
+  if ((int)trig->type == KX134_SENSOR_TRIG_IDLE) {
     drv_data->idle_trigger.chan = trig->chan;
     drv_data->idle_trigger.type = trig->type;
     drv_data->idle_handler = handler;
@@ -268,7 +268,7 @@ int kx134_trigger_set(const struct device *dev,
   if (trig->type == SENSOR_TRIG_DATA_READY &&
       trig->chan == SENSOR_CHAN_ACCEL_XYZ) {
     return kx134_trigger_drdy_set(dev, handler);
-  } else if (trig->chan == KX134_SENSOR_CHAN_INT_SOURCE) {
+  } else if ((int)trig->chan == KX134_SENSOR_CHAN_INT_SOURCE) {
     return kx134_trigger_any_set(dev, trig, handler);
   }
   LOG_ERR("Unsupported sensor trigger");

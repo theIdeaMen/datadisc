@@ -1,20 +1,16 @@
 /*
- * Copyright (c) 2021 Griffin Adams
+ * Copyright (c) 2021-2026 Griffin Adams
  *
  * SPDX-License-Identifier: Apache-2.0
  */
- #include "nrf5340_cpuapp_common-pinctrl.dtsi"
+#include "datadisc_nrf5340_cpuapp-pinctrl.dtsi"
 
 / {
 	chosen {
 		zephyr,console = &uart0;
 		zephyr,shell-uart = &uart0;
 		zephyr,uart-mcumgr = &uart0;
-		zephyr,bt-uart = &uart0;
-		zephyr,bt-mon-uart = &uart0;
-		zephyr,bt-c2h-uart = &uart0;
-		zephyr,bt-hci-rpmsg-ipc = &ipc0;
-		nordic,pm-ext-flash = &mx25u32;
+		zephyr,bt-hci = &bt_hci_ipc0;
 	};
 	
 	pwmleds {
@@ -23,15 +19,7 @@
 			pwms = <&pwm0 0 PWM_MSEC(20) PWM_POLARITY_NORMAL>;
 		};
 	};
-	
-	// gpio_fwd: nrf-gpio-forwarder {
-	// 	compatible = "nordic,nrf-gpio-forwarder";
-	// 	status = "okay";
-	// 	uart {
-	// 		gpios = <&gpio0 24 0>, <&gpio0 30 0>, <&gpio0 23 0>, <&gpio0 29 0>;
-	// 	};
-	// };
-	
+
 	/* These aliases are provided for compatibility with samples */
 	aliases {
 		pwm-led0 = &pwm_led0;
@@ -69,11 +57,10 @@
 	pinctrl-1 = <&i2c1_sleep>;
 	pinctrl-names = "default", "sleep";
 	
-	bm1422agmv@e {
+	bm1422: bm1422agmv@e {
 		compatible = "rohm,bm1422agmv";
 		reg = <0x0e>;
 		irq-gpios = <&gpio1 1 GPIO_ACTIVE_HIGH>;
-		label = "BM1422AGMV-MAG";
 	};
 };
 
@@ -88,14 +75,12 @@
 		compatible = "tdk,ch201";
 		reg = <0x45>;
 		wakeup-gpios = <&gpio1 12 GPIO_ACTIVE_HIGH>;
-		label = "CH201-TOF-PROG";
 	};
 	
 	ch201-app@29 {
 		compatible = "tdk,ch201";
 		reg = <0x29>;
 		irq-gpios = <&gpio1 13 GPIO_ACTIVE_HIGH>;
-		label = "CH201-TOF-APP";
 	};
 };
 
@@ -137,7 +122,6 @@
 		irq-gpios = <&gpio0 4 GPIO_ACTIVE_HIGH>,
 		 			<&gpio0 5 GPIO_ACTIVE_HIGH>;
 		wakeup-gpios = <&gpio0 6 GPIO_PULL_DOWN>;
-		label = "KX134-ALPHA";
 	};
 };
 
@@ -156,7 +140,6 @@
 		irq-gpios = <&gpio1 4 GPIO_ACTIVE_HIGH>,
 					<&gpio1 5 GPIO_ACTIVE_HIGH>;
 		wakeup-gpios = <&gpio1 6 GPIO_PULL_DOWN>;
-		label = "KX134-BETA";
 	};
 };
 
@@ -179,12 +162,23 @@
 		 * mode); 48 MHz quad reads and writes reliably.
 		 */
 		sck-frequency = <48000000>;
-		label = "MX25U32";
 		jedec-id = [c2 25 36];
 		size = <33554432>;
 		has-dpd;
 		t-enter-dpd = <10000>;
 		t-exit-dpd = <30000>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			/* The whole 4 MB chip: the FAT USB drive with the logs */
+			fat_partition: partition@0 {
+				label = "fat";
+				reg = <0x00000000 0x00400000>;
+			};
+		};
 	};
 };
 
@@ -200,64 +194,42 @@
 	status = "okay";
 };
 
-&flash0 {
-	partitions {
-		compatible = "fixed-partitions";
-		#address-cells = <1>;
-		#size-cells = <1>;
-
-		boot_partition: partition@0 {
-			label = "mcuboot";
-			reg = <0x00000000 0x00010000>;
-		};
-		slot0_partition: partition@10000 {
-			label = "image-0";
-		};
-		slot0_ns_partition: partition@50000 {
-			label = "image-0-nonsecure";
-		};
-		slot1_partition: partition@80000 {
-			label = "image-1";
-		};
-		slot1_ns_partition: partition@c0000 {
-			label = "image-1-nonsecure";
-		};
-		scratch_partition: partition@f0000 {
-			label = "image-scratch";
-			reg = <0x000f0000 0xa000>;
-		};
-		storage_partition: partition@fa000 {
-			label = "storage";
-			reg = <0x000fa000 0x00006000>;
-		};
-	};
-};
-
 zephyr_udc0: &usbd {
 	compatible = "nordic,nrf-usbd";
 	status = "okay";
 };
 
 / {
-
-	reserved-memory {
-		#address-cells = <1>;
-		#size-cells = <1>;
-		ranges;
-
-		sram0_image: image@20000000 {
-			/* Zephyr image(s) memory */
-		};
-
-		sram0_s: image_s@20000000 {
-			/* Secure image memory */
-		};
-
-		sram0_ns: image_ns@20040000 {
-			/* Non-Secure image memory */
-		};
+	/* USB drive (FAT) on the external flash, disk "NAND" */
+	msc_disk0 {
+		compatible = "zephyr,flash-disk";
+		partition = <&fat_partition>;
+		disk-name = "NAND";
+		cache-size = <4096>;
 	};
 };
 
-/* Include partition configuration file */
-#include "nrf5340_cpuapp_partition_conf.dts"
+/* DC/DC converters for the application and network cores; VREGH stays off */
+&vregmain {
+	regulator-initial-mode = <NRF5X_REG_MODE_DCDC>;
+};
+
+&vregradio {
+	regulator-initial-mode = <NRF5X_REG_MODE_DCDC>;
+};
+
+/* Crystals use the internal load capacitors */
+&hfxo {
+	load-capacitors = "internal";
+	load-capacitance-femtofarad = <16000>;
+};
+
+&lfxo {
+	load-capacitors = "internal";
+	load-capacitance-picofarad = <6>;
+};
+
+/* P0.02 and P0.03 are GPIOs (P0.03 switches the battery divider), not NFC */
+&uicr {
+	nfct-pins-as-gpios;
+};

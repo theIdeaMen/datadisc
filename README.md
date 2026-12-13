@@ -2,6 +2,61 @@
  DataDisc v2 Based on Zephyr OS and running on nRF5340
 
 ![DataDisc v2](/hardware/3d_view.jpg)
+
+## Building the firmware
+
+The firmware builds with [nRF Connect SDK](https://www.nordicsemi.com/Products/Development-software/nRF-Connect-SDK)
+**v3.4.3** (Zephyr 4.4). Install the SDK and its toolchain with nRF Connect for
+VS Code, or with `nrfutil sdk-manager install v3.4.3`.
+
+The board is `datadisc_nrf5340` (in `boards/datadisc/`). Build for the
+application core; sysbuild builds the other images with it: MCUboot, the
+network core bootloader (b0n) and the Bluetooth controller (`ipc_radio`).
+From a shell with the toolchain set up (for example `nrfutil sdk-manager
+toolchain launch --ncs-version v3.4.3 --shell`), in this folder:
+
+```bash
+export ZEPHYR_BASE=<ncs>/zephyr
+west build -b datadisc_nrf5340/nrf5340/cpuapp -d build . -- -DBOARD_ROOT=$PWD
+```
+
+On Windows, run it from the drive the project is on (west fails on paths
+across drives), and pass the board root with forward slashes, for example
+`-DBOARD_ROOT=D:/Projects/datadisc`.
+
+Files in `build/`:
+
+| File | What it is |
+| --- | --- |
+| `merged_datadisc_nrf5340_nrf5340_cpuapp.hex` | Application core: MCUboot and the signed app |
+| `merged_datadisc_nrf5340_nrf5340_cpunet.hex` | Network core: b0n, its key data and the Bluetooth controller |
+| `datadisc/zephyr/zephyr.signed.bin` | App update, for USB or Bluetooth |
+| `signed_by_mcuboot_and_b0_ipc_radio.bin` | Network core update, for USB or Bluetooth |
+| `dfu_application.zip` | Both updates in one package, for the nRF Connect Device Manager app |
+
+Flash memory layout (set in the board devicetree, the same as in firmware
+built with NCS v2.1.0): MCUboot `0x0`–`0x14000`, the app `0x14000`–`0x88000`,
+the update slot `0x88000`–`0xFC000`, and the Bluetooth settings (bonds and
+the pairing passkey) `0xFC000`–`0xFE000`. The 4 MB external flash holds the
+USB drive.
+
+### Flashing with a programmer
+
+Close VS Code (nRF Connect holds the J-Link) and flash both cores. To keep the
+pairing passkey and bonds, erase only up to `0xFC000` on the application core
+instead of erasing the whole chip:
+
+```bash
+nrfjprog --coprocessor CP_APPLICATION --erasepage 0x0-0xFC000
+nrfjprog --coprocessor CP_APPLICATION --program build/merged_datadisc_nrf5340_nrf5340_cpuapp.hex --verify
+nrfjprog --coprocessor CP_NETWORK --program build/merged_datadisc_nrf5340_nrf5340_cpunet.hex --chiperase --verify
+nrfjprog --reset
+```
+
+A DataDisc running firmware built with NCS v2.1.0 needs this once: the
+bootloaders and the link between the cores changed, so update both cores
+with a programmer rather than over USB or Bluetooth.
+
 ## Reading log files
 
 DataDisc saves each logging session to `latest.ddl` on its USB drive, and the
@@ -43,15 +98,17 @@ python3 <ncs>/bootloader/mcuboot/scripts/imgtool.py keygen -t ecdsa-p256 -k keys
 ```
 
 The build uses `keys/datadisc-signing.pem` automatically, or the file named by
-the `DATADISC_SIGNING_KEY` environment variable. `keys/` and `*.pem` are
+the `DATADISC_SIGNING_KEY` environment variable (or `-DDATADISC_SIGNING_KEY=`
+on the `west build` command line). `sysbuild/CMakeLists.txt` passes it to
+MCUboot and to the network core bootloader. `keys/` and `*.pem` are
 git-ignored: **never commit the key, and keep a backup**. If you lose it you
 can no longer update DataDiscs over Bluetooth, only by reflashing them with a
 programmer.
 
 Devices only learn the key when their bootloaders are flashed, so after
-creating or changing the key, flash `merged_domains.hex` once with a
-programmer. After that, updates over Bluetooth must be signed with the same
-key.
+creating or changing the key, flash both merged hex files once with a
+programmer (see "Flashing with a programmer"). After that, updates over
+Bluetooth must be signed with the same key.
 
 ## Firmware update over USB
 
@@ -71,12 +128,12 @@ bootloader was flashed with this setup at least once, using a programmer.
 2. Start the update, then plug in the DataDisc. `--wait` waits for it to appear:
 
    ```bash
-   dfu-util --wait -d 2fe3:0100 -a 1 -D build/zephyr/app_update.bin
+   dfu-util --wait -d 2fe3:0100 -a 1 -D build/datadisc/zephyr/zephyr.signed.bin
    ```
 
 3. MCUboot checks the signature, installs the update and starts the new app,
    which marks itself as good once it has started.
 
 For the network core (Bluetooth controller), use
-`build/zephyr/net_core_app_update.bin` the same way. Update one image per
-plug-in.
+`build/signed_by_mcuboot_and_b0_ipc_radio.bin` the same way. Update one image
+per plug-in.
