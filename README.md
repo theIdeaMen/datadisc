@@ -127,10 +127,12 @@ bootloader was flashed with this setup at least once, using a programmer.
    USB ID `2FE3` `0101`, select *WinUSB* and click *Install Driver*. (The
    log drive uses `2FE3` `0100`: leave its driver alone.)
 2. Start the update, then plug in the DataDisc. `-w` waits for it to appear
-   (use `-w`: the Windows build of dfu-util 0.11 rejects `--wait` before `-d`):
+   (use `-w`: the Windows build of dfu-util 0.11 rejects `--wait` before `-d`).
+   `-E 1` reopens the updater 1 second after it switches to update mode,
+   instead of the default 5 seconds, which is too late for MCUboot's window:
 
    ```bash
-   dfu-util -w -d 2fe3:0101 -a 1 -D build/datadisc/zephyr/zephyr.signed.bin
+   dfu-util -w -E 1 -d 2fe3:0101 -a 1 -D build/datadisc/zephyr/zephyr.signed.bin
    ```
 
 3. MCUboot checks the signature, installs the update and starts the new app,
