@@ -113,7 +113,7 @@ Bluetooth must be signed with the same key.
 ## Firmware update over USB
 
 MCUboot appears as a USB firmware-update device ("DataDisc Updater",
-`2fe3:0100`) for 5 seconds after every reset, then starts the app. When you
+`2fe3:0101`) for 5 seconds after every reset, then starts the app. When you
 plug USB into an idle DataDisc, the app reboots so that window opens; while
 logging it doesn't, so plug in again after the log ends. The log drive appears
 about 5 seconds later than before.
@@ -124,11 +124,13 @@ bootloader was flashed with this setup at least once, using a programmer.
 1. Install [dfu-util](https://dfu-util.sourceforge.net/). On Windows, the
    updater also needs the WinUSB driver once: in
    [Zadig](https://zadig.akeo.ie/), choose *Device → Create New Device*, enter
-   USB ID `2FE3` `0100`, select *WinUSB* and click *Install Driver*.
-2. Start the update, then plug in the DataDisc. `--wait` waits for it to appear:
+   USB ID `2FE3` `0101`, select *WinUSB* and click *Install Driver*. (The
+   log drive uses `2FE3` `0100`: leave its driver alone.)
+2. Start the update, then plug in the DataDisc. `-w` waits for it to appear
+   (use `-w`: the Windows build of dfu-util 0.11 rejects `--wait` before `-d`):
 
    ```bash
-   dfu-util --wait -d 2fe3:0100 -a 1 -D build/datadisc/zephyr/zephyr.signed.bin
+   dfu-util -w -d 2fe3:0101 -a 1 -D build/datadisc/zephyr/zephyr.signed.bin
    ```
 
 3. MCUboot checks the signature, installs the update and starts the new app,
