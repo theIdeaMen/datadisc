@@ -927,18 +927,7 @@ void accel_alpha_drdy_thread(void *p1, void *p2, void *p3) {
     return;
   }
 
-  struct sensor_trigger trig = {
-      .type = SENSOR_TRIG_DATA_READY,
-      .chan = SENSOR_CHAN_ACCEL_XYZ,
-  };
-
-  if (sensor_trigger_set(dev, &trig, accel_alpha_drdy_trigger_handler)) {
-    LOG_ERR("Could not set trigger");
-    return;
-  }
-
-  struct kx134_data *drv_data = dev->data;
-  LOG_INF("dev: %p, cb: %p", dev, drv_data->drdy_handler);
+  /* Data-ready is turned on only while logging: see sensors_drdy_enable() */
 
   msgq_item.id = ACCEL_ALPHA_ID;
   msgq_item.length = 18; // Number of bytes saved to log
@@ -1071,18 +1060,7 @@ void accel_beta_drdy_thread(void *p1, void *p2, void *p3) {
     return;
   }
 
-  struct sensor_trigger trig = {
-      .type = SENSOR_TRIG_DATA_READY,
-      .chan = SENSOR_CHAN_ACCEL_XYZ,
-  };
-
-  if (sensor_trigger_set(dev, &trig, accel_beta_drdy_trigger_handler)) {
-    LOG_ERR("Could not set trigger");
-    return;
-  }
-
-  struct kx134_data *drv_data = dev->data;
-  LOG_INF("dev: %p, cb: %p", dev, drv_data->drdy_handler);
+  /* Data-ready is turned on only while logging: see sensors_drdy_enable() */
 
   msgq_item.id = ACCEL_BETA_ID;
   msgq_item.length = 18; // Number of bytes saved to log
@@ -1212,15 +1190,7 @@ void magn_thread(void *p1, void *p2, void *p3) {
     return;
   }
 
-  struct sensor_trigger trig = {
-      .type = SENSOR_TRIG_DATA_READY,
-      .chan = SENSOR_CHAN_MAGN_XYZ,
-  };
-
-  if (sensor_trigger_set(dev, &trig, magn_trigger_handler)) {
-    LOG_ERR("Could not set trigger");
-    return;
-  }
+  /* Data-ready is turned on only while logging: see sensors_drdy_enable() */
 
   msgq_item.id = MAGN_ID;
   msgq_item.length = 18; // Number of bytes saved to log
@@ -1561,12 +1531,56 @@ SHELL_CMD_REGISTER(reboot, NULL, "Reboot device", cmd_reboot);
 *   Main
 *
 ****************************************************************/
+/*
+ * Turn the data-ready interrupts of both accelerometers and the magnetometer
+ * on or off. They are only needed while logging: at 1600 Hz the two
+ * accelerometers alone kept the CPU busy all the time, which stopped it from
+ * sleeping and starved Bluetooth (the sensor driver threads are cooperative).
+ * Double tap and idle detection use the sensors' other interrupt pin and keep
+ * working either way.
+ */
+static void sensors_drdy_enable(bool on) {
+  static const struct sensor_trigger accel_trig = {
+      .type = SENSOR_TRIG_DATA_READY,
+      .chan = SENSOR_CHAN_ACCEL_XYZ,
+  };
+  static const struct sensor_trigger magn_trig = {
+      .type = SENSOR_TRIG_DATA_READY,
+      .chan = SENSOR_CHAN_MAGN_XYZ,
+  };
+  const struct {
+    const struct device *dev;
+    const struct sensor_trigger *trig;
+    sensor_trigger_handler_t handler;
+  } drdy[] = {
+      {DEVICE_DT_GET(ACCEL_ALPHA_NODE), &accel_trig, accel_alpha_drdy_trigger_handler},
+      {DEVICE_DT_GET(ACCEL_BETA_NODE), &accel_trig, accel_beta_drdy_trigger_handler},
+      {DEVICE_DT_GET(MAGN_NODE), &magn_trig, magn_trigger_handler},
+  };
+
+  for (size_t i = 0; i < ARRAY_SIZE(drdy); i++) {
+    if (!device_is_ready(drdy[i].dev)) {
+      continue;
+    }
+    if (sensor_trigger_set(drdy[i].dev, drdy[i].trig, on ? drdy[i].handler : NULL)) {
+      LOG_ERR("Could not turn %s data-ready %s", drdy[i].dev->name, on ? "on" : "off");
+    }
+  }
+}
+
 /* Only called from main(): the one place datadisc_state changes. */
 static void set_state(Machine_State new_state) {
   Machine_State old_state = get_state();
 
   if (new_state == old_state) {
     return;
+  }
+
+  // Sample only while logging
+  if (new_state == LOG) {
+    sensors_drdy_enable(true);
+  } else if (old_state == LOG) {
+    sensors_drdy_enable(false);
   }
 
   atomic_set(&datadisc_state, new_state);

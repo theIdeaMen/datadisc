@@ -123,17 +123,32 @@ int kx134_trigger_drdy_set(const struct device *dev,
   drv_data->drdy_handler = handler;
   k_mutex_unlock(&drv_data->trigger_mutex);
 
-  status = kx134_reg_write_mask(dev, KX134_INC4, KX134_INC4_DRDYI1_MSK, KX134_INC4_DRDYI1_MODE(1));
-  if ((handler == NULL) || (status < 0)) {
+  if (handler == NULL) {
+    /*
+     * Stop listening to the data-ready pin. The sensor keeps measuring (its
+     * tap and motion detection on INT2 still work), but the CPU no longer
+     * reads every sample.
+     */
+    status = gpio_pin_interrupt_configure_dt(&cfg->gpio_drdy, GPIO_INT_DISABLE);
+    atomic_clear_bit(&drv_data->trig_flags, TRIGGED_INT1);
     return status;
   }
 
-  kx134_clear_interrupts(dev);
+  status = kx134_reg_write_mask(dev, KX134_INC4, KX134_INC4_DRDYI1_MSK, KX134_INC4_DRDYI1_MODE(1));
+  if (status < 0) {
+    return status;
+  }
 
+  /*
+   * Enable the pin interrupt before releasing the latched interrupt: a sample
+   * that arrives in between then still gives a new edge.
+   */
   status = gpio_pin_interrupt_configure_dt(&cfg->gpio_drdy, GPIO_INT_EDGE_TO_ACTIVE);
   if (status < 0) {
     return status;
   }
+
+  kx134_clear_interrupts(dev);
 
   return kx134_reg_write_mask(dev, KX134_CNTL1, KX134_CNTL1_DRDY_EN_MSK, KX134_CNTL1_DRDY_EN_MODE(1));
 }

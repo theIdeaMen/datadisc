@@ -69,6 +69,11 @@ int bm1422_trigger_drdy_set(const struct device *dev,
   drv_data->drdy_handler = handler;
   k_mutex_unlock(&drv_data->trigger_mutex);
 
+  if (handler == NULL) {
+    /* Stop listening to the data-ready pin; the sensor keeps measuring */
+    return gpio_pin_interrupt_configure_dt(&cfg->gpio_drdy, GPIO_INT_DISABLE);
+  }
+
   bm1422_clear_interrupts(dev);
 
   status = gpio_pin_interrupt_configure_dt(&cfg->gpio_drdy, GPIO_INT_EDGE_TO_ACTIVE);
