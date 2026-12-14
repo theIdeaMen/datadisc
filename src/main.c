@@ -49,6 +49,7 @@
 #include "battery.h"
 #include "kx134.h"
 #include "bm1422.h"
+#include "log_download.h"
 
 LOG_MODULE_REGISTER(main, CONFIG_LOG_DEFAULT_LEVEL);
 
@@ -438,7 +439,10 @@ static void datadisc_bt_init() {
   LOG_INF("build time: " __DATE__ " " __TIME__ "\n");
 
   // The mcumgr command groups and the SMP Bluetooth service register
-  // themselves (CONFIG_MCUMGR_GRP_*, CONFIG_MCUMGR_TRANSPORT_BT)
+  // themselves (CONFIG_MCUMGR_GRP_*, CONFIG_MCUMGR_TRANSPORT_BT). Only the
+  // rules for log downloads need setting up.
+  log_download_init();
+
   err = bt_enable(NULL);
   if (err) {
     LOG_ERR("Bluetooth init failed (err %d)\n", err);
@@ -1735,6 +1739,7 @@ static void usb_drive_set(bool on) {
 static void erase_storage(void) {
   int err;
 
+  log_download_set_busy(true);
   set_state(ERASE);
 
   // Make sure the host is not using the drive while it is erased
@@ -1754,6 +1759,7 @@ static void erase_storage(void) {
   // Ignore anything requested while erasing, such as taps from handling
   k_msgq_purge(&state_evt_msgq);
 
+  log_download_set_busy(false);
   set_state(IDLE);
 }
 
@@ -1829,6 +1835,7 @@ int main(void) {
         break;
       }
       writer_busy = true;
+      log_download_set_busy(true);
       set_state(LOG);
       k_sem_give(&log_start_sem);
       break;
@@ -1843,6 +1850,7 @@ int main(void) {
 
     case EVT_LOG_CLOSED:
       writer_busy = false;
+      log_download_set_busy(false);
       // The writer may stop on its own (storage full, write error)
       if (get_state() == LOG) {
         set_state(IDLE);
