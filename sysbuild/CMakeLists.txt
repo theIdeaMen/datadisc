@@ -46,6 +46,11 @@ else()
   unset(CLI_SB_CONFIG_SECURE_BOOT_SIGNING_KEY_FILE CACHE)
 endif()
 
+# MCUboot image hooks (sysbuild/mcuboot_hooks): refuse to start a network core
+# image that was sent to the app slot. Only the MCUboot build gets them.
+set(mcuboot_EXTRA_ZEPHYR_MODULES ${CMAKE_CURRENT_LIST_DIR}/mcuboot_hooks
+    CACHE INTERNAL "DataDisc MCUboot hooks")
+
 find_package(Sysbuild REQUIRED HINTS $ENV{ZEPHYR_BASE})
 
 project(sysbuild LANGUAGES)

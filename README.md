@@ -31,8 +31,16 @@ Files in `build/`:
 | `merged_datadisc_nrf5340_nrf5340_cpuapp.hex` | Application core: MCUboot and the signed app |
 | `merged_datadisc_nrf5340_nrf5340_cpunet.hex` | Network core: b0n, its key data and the Bluetooth controller |
 | `datadisc/zephyr/zephyr.signed.bin` | App update, for USB or Bluetooth |
-| `signed_by_mcuboot_and_b0_ipc_radio.bin` | Network core update, for USB or Bluetooth |
-| `dfu_application.zip` | Both updates in one package, for the nRF Connect Device Manager app |
+| `dfu_application.zip` | The app update as a package, for the nRF Connect Device Manager app |
+
+The network core (Bluetooth controller) is updated with a programmer only:
+see "Flashing with a programmer". The SDK also builds
+`signed_by_mcuboot_and_b0_ipc_radio.bin`, a network core update file: don't
+send it over USB or Bluetooth. MCUboot only recognises a network core update
+when the network core has its own update slot, which this layout doesn't
+have. It refuses the file as an app: sent over USB, MCUboot waits in the
+updater for an app; sent over Bluetooth, it erases the file and keeps the
+current app.
 
 Flash memory layout (set in the board devicetree, the same as in firmware
 built with NCS v2.1.0): MCUboot `0x0`–`0x14000`, the app `0x14000`–`0x88000`,
@@ -135,9 +143,11 @@ bootloader was flashed with this setup at least once, using a programmer.
    dfu-util -w -E 1 -d 2fe3:0101 -a 1 -D build/datadisc/zephyr/zephyr.signed.bin
    ```
 
-3. MCUboot checks the signature, installs the update and starts the new app,
-   which marks itself as good once it has started.
+3. The DataDisc restarts, MCUboot checks the signature and starts the new
+   app.
 
-For the network core (Bluetooth controller), use
-`build/signed_by_mcuboot_and_b0_ipc_radio.bin` the same way. Update one image
-per plug-in.
+The USB updater writes straight over the app; there is no copy of the old
+app to go back to. If the update is cut short, or the file isn't a signed
+DataDisc app, MCUboot doesn't start it: it stays in the updater (`2fe3:0101`)
+until you send a good app with the same command. Only app updates work
+over USB; for the network core, see "Flashing with a programmer".
