@@ -17,6 +17,15 @@
 LOG_MODULE_DECLARE(KX134, CONFIG_SENSOR_LOG_LEVEL);
 
 #define TRIGGED_INT1   1
+#define TRIGGED_INT2   2
+
+/*
+ * With a pulsed INT1 (CONFIG_KX134_IEL1) a data-ready pass needs no status
+ * read and no INT_REL read: that saves two of the three SPI transfers per
+ * sample. INT2 (tap, motion, idle) stays latched and is read and released
+ * when its pin fires.
+ */
+#define INT1_PULSED    IS_ENABLED(CONFIG_KX134_IEL1)
 
 /*
  * Runs in the driver thread (or system work queue), never in an ISR, so it
@@ -26,16 +35,18 @@ static void kx134_thread_cb(const struct device *dev) {
   const struct kx134_config *cfg = dev->config;
   struct kx134_data *drv_data = dev->data;
   bool int1 = atomic_test_and_clear_bit(&drv_data->trig_flags, TRIGGED_INT1);
+  bool int2 = atomic_test_and_clear_bit(&drv_data->trig_flags, TRIGGED_INT2);
+  bool read_status = int2 || !INT1_PULSED;
   uint8_t buf[3];
 
   k_mutex_lock(&drv_data->trigger_mutex, K_FOREVER);
 
   /*
-   * Read the latched INT2 sources on every pass, before INT_REL is read
-   * below. Reading INT_REL clears them, so an INT2 event that arrives while
-   * a data-ready interrupt is being handled would otherwise be lost.
+   * Read the latched INT2 sources before INT_REL is read below, which clears
+   * them. With a latched INT1 this happens on every pass, so an INT2 event
+   * that arrives while a data-ready interrupt is being handled isn't lost.
    */
-  if (cfg->gpio_int.port && !kx134_get_reg(dev, buf, KX134_INS1, 3)) {
+  if (read_status && cfg->gpio_int.port && !kx134_get_reg(dev, buf, KX134_INS1, 3)) {
     drv_data->tap_int = buf[0];
     drv_data->func_int = buf[1];
     drv_data->wkup_int = buf[2];
@@ -59,7 +70,9 @@ static void kx134_thread_cb(const struct device *dev) {
     drv_data->dbtp_handler(dev, &drv_data->dbtp_trigger);
   }
 
-  kx134_clear_interrupts(dev);
+  if (read_status) {
+    kx134_clear_interrupts(dev);
+  }
   k_mutex_unlock(&drv_data->trigger_mutex);
 }
 
@@ -84,6 +97,8 @@ static void kx134_gpio_int2_callback(const struct device *dev,
   struct kx134_data *drv_data = CONTAINER_OF(cb, struct kx134_data, gpio_int2_cb);
 
   ARG_UNUSED(pins);
+
+  atomic_set_bit(&drv_data->trig_flags, TRIGGED_INT2);
 
 #if defined(CONFIG_KX134_TRIGGER_OWN_THREAD)
   k_sem_give(&drv_data->gpio_sem);
