@@ -93,6 +93,25 @@ The passkey stays the same across reboots and is rewritten to `PAIRING.TXT`
 on every boot and after an erase. The DataDisc remembers its two most recent
 phones; pairing a third replaces the oldest.
 
+A paired Windows PC reconnects to the DataDisc by itself (to show its battery
+level). While it is connected, the DataDisc doesn't advertise, so other
+devices can't find it: remove the DataDisc in Windows' Bluetooth settings when
+you no longer need it there.
+
+### Firmware update over Bluetooth
+
+Use the nRF Connect Device Manager app with `dfu_application.zip`, or a PC
+tool such as [smpmgr](https://github.com/intercreate/smpmgr) with
+`zephyr.signed.bin`:
+
+```bash
+smpmgr --ble <DataDisc address> upgrade build/datadisc/zephyr/zephyr.signed.bin
+```
+
+The new app goes into the update slot; after the reset MCUboot swaps it in
+and the app confirms itself once it starts. If it never gets that far,
+MCUboot goes back to the old one at the next reset.
+
 ## Firmware signing key
 
 MCUboot only installs firmware signed with your key, for both the app core and
