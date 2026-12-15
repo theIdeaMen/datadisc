@@ -112,6 +112,35 @@ The new app goes into the update slot; after the reset MCUboot swaps it in
 and the app confirms itself once it starts. If it never gets that far,
 MCUboot goes back to the old one at the next reset.
 
+### Downloading logs over Bluetooth
+
+A paired phone or PC can download `latest.ddl` and `oldest.ddl` with
+mcumgr's file system commands, over the same Bluetooth service as firmware
+updates. The DUI web app does this. From a PC:
+
+```bash
+smpmgr --ble <DataDisc address> file download /NAND:/latest.ddl latest.ddl
+```
+
+Bluetooth access is read-only and limited to those two files
+(`src/log_download.c`):
+
+| Request | Answer |
+| --- | --- |
+| Download `/NAND:/latest.ddl` or `/NAND:/oldest.ddl` | The file, 2 KB per request; the first answer also has its length |
+| A log file that doesn't exist yet | Not found: `{"err": {"group": 8, "rc": 3}}` (fs group error 3); SMP v1 clients get rc 5 |
+| Any other file, such as `PAIRING.TXT` | rc 11 (access denied) |
+| Upload, or any other change to the files | rc 11 (access denied) |
+| Anything, while a log is being written or the storage erased | rc 10 (busy) |
+
+Clients using SMP v2, such as smpmgr, get the fs group's own error for a missing
+file; mcumgr only turns it into rc 5 for the older SMP v1. The other answers are
+plain rc values in both versions.
+
+A download that gets rc 10 partway through must start again at offset 0: the
+log that started has replaced the file. Requests can keep getting rc 10 for up to
+1.5 s after the log closes, until the old file is closed.
+
 ## Firmware signing key
 
 MCUboot only installs firmware signed with your key, for both the app core and
