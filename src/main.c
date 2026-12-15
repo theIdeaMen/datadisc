@@ -1270,6 +1270,67 @@ K_THREAD_DEFINE(runtime_compute_id, STACKSIZE, runtime_compute_thread,
  * Q-SPI FLASH
  ********************************************/
 /*
+ * The log is written in whole 4 KB blocks and synced about once a second.
+ * The USB drive's flash layer caches one 4 KB erase page, so every sync
+ * rewrites the data page, a FAT page and the directory page (an erase and a
+ * program each). Syncing every 4 KB, as before, cost about 130 ms per 4 KB:
+ * after hard motion the writer fell behind and the queues filled, so all
+ * sensors lost samples in bursts. Whole, block-aligned writes also go
+ * straight to the disk instead of through FatFs's sector buffer.
+ *
+ * If power is lost during a log, up to about a second of data (plus the
+ * block not yet written) is lost; the rest of the file stays readable.
+ */
+#define LOG_BLOCK_SIZE 4096
+#define LOG_SYNC_INTERVAL_MS 1000
+
+static uint8_t log_block[LOG_BLOCK_SIZE];
+static size_t log_block_len;
+
+/* Write the buffered bytes. -ENOSPC if the volume is full. */
+static int log_block_write(struct fs_file_t *file) {
+  ssize_t rc;
+
+  if (log_block_len == 0) {
+    return 0;
+  }
+  rc = fs_write(file, log_block, log_block_len);
+  if (rc < 0) {
+    return rc;
+  }
+  if ((size_t)rc < log_block_len) {
+    // FAT returns a short write, not an error, when the volume is full
+    return -ENOSPC;
+  }
+  log_block_len = 0;
+  return 0;
+}
+
+/* Add bytes to the log, writing each block as it fills. */
+static int log_append(struct fs_file_t *file, const void *data, size_t len, bool *written) {
+  const uint8_t *src = data;
+
+  while (len > 0) {
+    size_t n = MIN(len, LOG_BLOCK_SIZE - log_block_len);
+
+    memcpy(&log_block[log_block_len], src, n);
+    log_block_len += n;
+    src += n;
+    len -= n;
+
+    if (log_block_len == LOG_BLOCK_SIZE) {
+      int rc = log_block_write(file);
+
+      if (rc < 0) {
+        return rc;
+      }
+      *written = true;
+    }
+  }
+  return 0;
+}
+
+/*
  * Log writer. Waits for main() to give log_start_sem, writes one log, then
  * posts EVT_LOG_CLOSED and waits for the next start. It never changes the
  * state itself: to end a log early it posts EVT_STOP_LOG.
@@ -1281,8 +1342,9 @@ void spi_flash_thread(void *p1, void *p2, void *p3) {
   bool file_open;
   bool stop_requested;
   int rc;
-  uint16_t data_size;
+  bool unsynced;
   int64_t log_start_ms;
+  int64_t last_sync_ms;
   uint8_t buffer[20];
   uint8_t latest_fname[20];
   uint8_t oldest_fname[20];
@@ -1295,7 +1357,8 @@ void spi_flash_thread(void *p1, void *p2, void *p3) {
     log_start_ms = k_uptime_get();
     file_open = false;
     stop_requested = false;
-    data_size = 0;
+    unsynced = false;
+    log_block_len = 0;
     for (int i = 0; i < SRC_COUNT; i++) {
       atomic_clear(&dropped_samples[i]);
     }
@@ -1331,19 +1394,14 @@ void spi_flash_thread(void *p1, void *p2, void *p3) {
     }
     file_open = true;
 
-    snprintf(buffer, 5, "DDL\n");
-
-    rc = fs_write(&file, buffer, strlen(buffer));
+    // The header goes through the block buffer too, so that every block
+    // written starts at a multiple of 4 KB in the file
+    rc = log_append(&file, "DDL\n", 4, &unsynced);
     if (rc < 0) {
-      LOG_ERR("FAIL: write %s: %d\n", (buffer), rc);
+      LOG_ERR("FAIL: write header: %d\n", rc);
       goto out;
     }
-
-    rc = fs_sync(&file);
-    if (rc < 0) {
-      LOG_ERR("FAIL: sync %s: %d\n", (latest_fname), rc);
-      goto out;
-    }
+    last_sync_ms = k_uptime_get();
 
     while (1) {
 
@@ -1355,26 +1413,25 @@ void spi_flash_thread(void *p1, void *p2, void *p3) {
         memcpy(buffer+2, &data_item.timestamp, sizeof(data_item.timestamp));
         memcpy(buffer+2+sizeof(data_item.timestamp), &data_item.data_x, data_item.length - 6);
 
-        rc = fs_write(&file, buffer, data_item.length);
+        rc = log_append(&file, buffer, data_item.length, &unsynced);
+        if (rc == -ENOSPC) {
+          LOG_WRN("Storage full, stopping log");
+          goto out;
+        }
         if (rc < 0) {
           LOG_ERR("FAIL: write %s: %d\n", (latest_fname), rc);
           goto out;
         }
-        if (rc < data_item.length) {
-          // FAT returns a short write, not an error, when the volume is full
-          LOG_WRN("Storage full, stopping log");
+      }
+
+      if (unsynced && k_uptime_get() - last_sync_ms >= LOG_SYNC_INTERVAL_MS) {
+        rc = fs_sync(&file);
+        if (rc < 0) {
+          LOG_ERR("FAIL: sync %s: %d\n", (latest_fname), rc);
           goto out;
         }
-        data_size += data_item.length;
-
-        if (data_size >= 4096) {
-          rc = fs_sync(&file);
-          if (rc < 0) {
-            LOG_ERR("FAIL: sync %s: %d\n", (latest_fname), rc);
-            goto out;
-          }
-          data_size = 0;
-        }
+        unsynced = false;
+        last_sync_ms = k_uptime_get();
       }
 
       // Once main() has left LOG, no new samples are queued: finish when
@@ -1396,8 +1453,14 @@ void spi_flash_thread(void *p1, void *p2, void *p3) {
 
   out:
     if (file_open) {
-      snprintf(buffer, 5, "EOF\n");
-      rc = fs_write(&file, buffer, strlen(buffer));
+      // Nothing more fits if the volume is full; the file is still closed
+      rc = log_append(&file, "EOF\n", 4, &unsynced);
+      if (rc == 0) {
+        rc = log_block_write(&file);
+      }
+      if (rc < 0) {
+        LOG_WRN("Could not finish %s: %d", (latest_fname), rc);
+      }
 
       rc = fs_close(&file);
       LOG_INF("%s close: %d\n", (latest_fname), rc);
