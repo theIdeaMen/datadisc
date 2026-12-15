@@ -1,0 +1,25 @@
+# DataDisc v2 nRF5340 board configuration
+
+# Copyright (c) 2020-2026 Griffin Adams
+# SPDX-License-Identifier: Apache-2.0
+
+config HW_STACK_PROTECTION
+	default ARCH_HAS_STACK_PROTECTION
+
+if NORDIC_QSPI_NOR
+
+config NORDIC_QSPI_NOR_FLASH_LAYOUT_PAGE_SIZE
+	default 4096
+
+endif # NORDIC_QSPI_NOR
+
+if BOARD_DATADISC_NRF5340_NRF5340_CPUAPP
+
+config BT_HCI_IPC
+	default y if BT_HCI
+
+config HEAP_MEM_POOL_ADD_SIZE_BOARD
+	int
+	default 4096 if BT_HCI_IPC
+
+endif # BOARD_DATADISC_NRF5340_NRF5340_CPUAPP

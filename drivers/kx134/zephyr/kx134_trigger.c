@@ -7,16 +7,25 @@
 #define DT_DRV_COMPAT kionix_kx134_1211
 
 #include "kx134.h"
-#include <device.h>
-#include <drivers/gpio.h>
-#include <drivers/sensor.h>
-#include <kernel.h>
-#include <sys/util.h>
-#include <logging/log.h>
+#include <zephyr/device.h>
+#include <zephyr/drivers/gpio.h>
+#include <zephyr/drivers/sensor.h>
+#include <zephyr/kernel.h>
+#include <zephyr/sys/util.h>
+#include <zephyr/logging/log.h>
 
 LOG_MODULE_DECLARE(KX134, CONFIG_SENSOR_LOG_LEVEL);
 
 #define TRIGGED_INT1   1
+#define TRIGGED_INT2   2
+
+/*
+ * With a pulsed INT1 (CONFIG_KX134_IEL1) a data-ready pass needs no status
+ * read and no INT_REL read: that saves two of the three SPI transfers per
+ * sample. INT2 (tap, motion, idle) stays latched and is read and released
+ * when its pin fires.
+ */
+#define INT1_PULSED    IS_ENABLED(CONFIG_KX134_IEL1)
 
 /*
  * Runs in the driver thread (or system work queue), never in an ISR, so it
@@ -26,16 +35,18 @@ static void kx134_thread_cb(const struct device *dev) {
   const struct kx134_config *cfg = dev->config;
   struct kx134_data *drv_data = dev->data;
   bool int1 = atomic_test_and_clear_bit(&drv_data->trig_flags, TRIGGED_INT1);
+  bool int2 = atomic_test_and_clear_bit(&drv_data->trig_flags, TRIGGED_INT2);
+  bool read_status = int2 || !INT1_PULSED;
   uint8_t buf[3];
 
   k_mutex_lock(&drv_data->trigger_mutex, K_FOREVER);
 
   /*
-   * Read the latched INT2 sources on every pass, before INT_REL is read
-   * below. Reading INT_REL clears them, so an INT2 event that arrives while
-   * a data-ready interrupt is being handled would otherwise be lost.
+   * Read the latched INT2 sources before INT_REL is read below, which clears
+   * them. With a latched INT1 this happens on every pass, so an INT2 event
+   * that arrives while a data-ready interrupt is being handled isn't lost.
    */
-  if (cfg->gpio_int.port && !kx134_get_reg(dev, buf, KX134_INS1, 3)) {
+  if (read_status && cfg->gpio_int.port && !kx134_get_reg(dev, buf, KX134_INS1, 3)) {
     drv_data->tap_int = buf[0];
     drv_data->func_int = buf[1];
     drv_data->wkup_int = buf[2];
@@ -59,7 +70,9 @@ static void kx134_thread_cb(const struct device *dev) {
     drv_data->dbtp_handler(dev, &drv_data->dbtp_trigger);
   }
 
-  kx134_clear_interrupts(dev);
+  if (read_status) {
+    kx134_clear_interrupts(dev);
+  }
   k_mutex_unlock(&drv_data->trigger_mutex);
 }
 
@@ -84,6 +97,8 @@ static void kx134_gpio_int2_callback(const struct device *dev,
   struct kx134_data *drv_data = CONTAINER_OF(cb, struct kx134_data, gpio_int2_cb);
 
   ARG_UNUSED(pins);
+
+  atomic_set_bit(&drv_data->trig_flags, TRIGGED_INT2);
 
 #if defined(CONFIG_KX134_TRIGGER_OWN_THREAD)
   k_sem_give(&drv_data->gpio_sem);
@@ -123,17 +138,32 @@ int kx134_trigger_drdy_set(const struct device *dev,
   drv_data->drdy_handler = handler;
   k_mutex_unlock(&drv_data->trigger_mutex);
 
-  status = kx134_reg_write_mask(dev, KX134_INC4, KX134_INC4_DRDYI1_MSK, KX134_INC4_DRDYI1_MODE(1));
-  if ((handler == NULL) || (status < 0)) {
+  if (handler == NULL) {
+    /*
+     * Stop listening to the data-ready pin. The sensor keeps measuring (its
+     * tap and motion detection on INT2 still work), but the CPU no longer
+     * reads every sample.
+     */
+    status = gpio_pin_interrupt_configure_dt(&cfg->gpio_drdy, GPIO_INT_DISABLE);
+    atomic_clear_bit(&drv_data->trig_flags, TRIGGED_INT1);
     return status;
   }
 
-  kx134_clear_interrupts(dev);
+  status = kx134_reg_write_mask(dev, KX134_INC4, KX134_INC4_DRDYI1_MSK, KX134_INC4_DRDYI1_MODE(1));
+  if (status < 0) {
+    return status;
+  }
 
+  /*
+   * Enable the pin interrupt before releasing the latched interrupt: a sample
+   * that arrives in between then still gives a new edge.
+   */
   status = gpio_pin_interrupt_configure_dt(&cfg->gpio_drdy, GPIO_INT_EDGE_TO_ACTIVE);
   if (status < 0) {
     return status;
   }
+
+  kx134_clear_interrupts(dev);
 
   return kx134_reg_write_mask(dev, KX134_CNTL1, KX134_CNTL1_DRDY_EN_MSK, KX134_CNTL1_DRDY_EN_MODE(1));
 }
@@ -200,7 +230,7 @@ int kx134_trigger_any_set(const struct device *dev,
     #endif /* CONFIG_KX134_DTRE */
   }
 
-  if (trig->type == KX134_SENSOR_TRIG_IDLE) {
+  if ((int)trig->type == KX134_SENSOR_TRIG_IDLE) {
     drv_data->idle_trigger.chan = trig->chan;
     drv_data->idle_trigger.type = trig->type;
     drv_data->idle_handler = handler;
@@ -268,7 +298,7 @@ int kx134_trigger_set(const struct device *dev,
   if (trig->type == SENSOR_TRIG_DATA_READY &&
       trig->chan == SENSOR_CHAN_ACCEL_XYZ) {
     return kx134_trigger_drdy_set(dev, handler);
-  } else if (trig->chan == KX134_SENSOR_CHAN_INT_SOURCE) {
+  } else if ((int)trig->chan == KX134_SENSOR_CHAN_INT_SOURCE) {
     return kx134_trigger_any_set(dev, trig, handler);
   }
   LOG_ERR("Unsupported sensor trigger");

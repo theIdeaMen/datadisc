@@ -7,12 +7,12 @@
 #define DT_DRV_COMPAT rohm_bm1422agmv
 
 #include "bm1422.h"
-#include <device.h>
-#include <drivers/gpio.h>
-#include <drivers/sensor.h>
-#include <kernel.h>
-#include <sys/util.h>
-#include <logging/log.h>
+#include <zephyr/device.h>
+#include <zephyr/drivers/gpio.h>
+#include <zephyr/drivers/sensor.h>
+#include <zephyr/kernel.h>
+#include <zephyr/sys/util.h>
+#include <zephyr/logging/log.h>
 
 LOG_MODULE_DECLARE(BM1422, CONFIG_SENSOR_LOG_LEVEL);
 
@@ -68,6 +68,11 @@ int bm1422_trigger_drdy_set(const struct device *dev,
   k_mutex_lock(&drv_data->trigger_mutex, K_FOREVER);
   drv_data->drdy_handler = handler;
   k_mutex_unlock(&drv_data->trigger_mutex);
+
+  if (handler == NULL) {
+    /* Stop listening to the data-ready pin; the sensor keeps measuring */
+    return gpio_pin_interrupt_configure_dt(&cfg->gpio_drdy, GPIO_INT_DISABLE);
+  }
 
   bm1422_clear_interrupts(dev);
 

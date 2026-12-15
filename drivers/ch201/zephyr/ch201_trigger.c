@@ -7,13 +7,13 @@
 #define DT_DRV_COMPAT rohm_bm1422agmv
 
 #include "bm1422.h"
-#include <device.h>
-#include <drivers/gpio.h>
-#include <drivers/sensor.h>
-#include <kernel.h>
-#include <sys/util.h>
+#include <zephyr/device.h>
+#include <zephyr/drivers/gpio.h>
+#include <zephyr/drivers/sensor.h>
+#include <zephyr/kernel.h>
+#include <zephyr/sys/util.h>
 
-#include <logging/log.h>
+#include <zephyr/logging/log.h>
 LOG_MODULE_DECLARE(BM1422, CONFIG_SENSOR_LOG_LEVEL);
 
 static void bm1422_thread_cb(const struct device *dev) {

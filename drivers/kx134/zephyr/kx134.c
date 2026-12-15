@@ -6,19 +6,19 @@
 
 #define DT_DRV_COMPAT kionix_kx134_1211
 
-#include <init.h>
-#include <kernel.h>
+#include <zephyr/init.h>
+#include <zephyr/kernel.h>
 #include <stdlib.h>
 #include <string.h>
 
-#include <drivers/sensor.h>
-#include <drivers/gpio.h>
-#include <drivers/spi.h>
-#include <drivers/i2c.h>
+#include <zephyr/drivers/sensor.h>
+#include <zephyr/drivers/gpio.h>
+#include <zephyr/drivers/spi.h>
+#include <zephyr/drivers/i2c.h>
 
-#include <logging/log.h>
-#include <sys/__assert.h>
-#include <sys/printk.h>
+#include <zephyr/logging/log.h>
+#include <zephyr/sys/__assert.h>
+#include <zephyr/sys/printk.h>
 
 #include "kx134.h"
 
@@ -259,7 +259,7 @@ static int kx134_software_reset(const struct device *dev)
  *		Accepted values: 
  * @return 0 in case of success, negative error code otherwise.
  */
-static int kx134_set_op_mode(const struct device *dev,
+static __maybe_unused int kx134_set_op_mode(const struct device *dev,
 				const struct sensor_value *val)
 {
 	return -1; // TODO: Write an runtime op mode change like odr
@@ -464,7 +464,7 @@ static int kx134_channel_get(const struct device *dev,
 {
 	struct kx134_data *data = dev->data;
 
-	switch (chan) {
+	switch ((int)chan) {
 	case SENSOR_CHAN_ACCEL_X:
 		kx134_accel_convert(val, data->acc_x, data->selected_range);
 		break;
@@ -866,14 +866,14 @@ static int kx134_init(const struct device *dev)
 	data->dev = dev;
 
 #ifdef CONFIG_KX134_I2C
-	if (!device_is_ready(cfg->i2c.bus))
+	if (!i2c_is_ready_dt(&cfg->i2c))
 	{
 		LOG_ERR("I2C bus not ready!");
 		return -ENODEV;
 	}
 #endif
 #ifdef CONFIG_KX134_SPI
-	if (!spi_is_ready(&cfg->spi))
+	if (!spi_is_ready_dt(&cfg->spi))
 	{
 		LOG_ERR("SPI device not found");
 		return -ENODEV;
@@ -920,7 +920,7 @@ static int kx134_init(const struct device *dev)
 	static const struct kx134_config kx134_config_##inst = {                                                         \
 		/* initialize ROM values as needed. */                                                                       \
 		COND_CODE_1(DT_INST_ON_BUS(inst, spi),                                                                       \
-					(.spi = SPI_DT_SPEC_INST_GET(inst, SPI_OP_MODE_MASTER | SPI_TRANSFER_MSB | SPI_WORD_SET(8), 0)), \
+					(.spi = SPI_DT_SPEC_INST_GET(inst, SPI_OP_MODE_MASTER | SPI_TRANSFER_MSB | SPI_WORD_SET(8))), \
 					(.i2c = I2C_DT_SPEC_INST_GET(inst))),                                                            \
 		.gpio_drdy =                                                                                                 \
 			GPIO_DT_SPEC_INST_GET_BY_IDX(inst, irq_gpios, 0),                                                        \

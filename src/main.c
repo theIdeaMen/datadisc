@@ -9,45 +9,42 @@
 #include <stdlib.h>
 #include <ctype.h>
 
-#include <zephyr.h>
-#include <kernel.h>
-#include <device.h>
+#include <zephyr/kernel.h>
+#include <zephyr/kernel.h>
+#include <zephyr/device.h>
 #include <errno.h>
-#include <version.h>
+#include <zephyr/version.h>
 
 #include <SEGGER_RTT.h>
-#include <logging/log.h>
-#include <logging/log_ctrl.h>
-#include <sys/util.h>
-#include <sys/byteorder.h>
-#include <sys/reboot.h>
-#include <shell/shell.h>
+#include <zephyr/logging/log.h>
+#include <zephyr/logging/log_ctrl.h>
+#include <zephyr/sys/util.h>
+#include <zephyr/sys/byteorder.h>
+#include <zephyr/sys/reboot.h>
+#include <zephyr/shell/shell.h>
 
 #include <ff.h>
-#include <fs/fs.h>
-#include <storage/flash_map.h>
-#include <usb/usb_device.h>
+#include <zephyr/fs/fs.h>
+#include <zephyr/storage/flash_map.h>
+#include <zephyr/usb/usbd.h>
+#include <zephyr/usb/class/usbd_msc.h>
 #include <hal/nrf_usbreg.h>
-#include <dfu/mcuboot.h>
+#include <zephyr/dfu/mcuboot.h>
 
-#include <drivers/flash.h>
-#include <drivers/gpio.h>
-#include <drivers/pwm.h>
-#include <drivers/sensor.h>
-#include <drivers/uart.h>
+#include <zephyr/drivers/flash.h>
+#include <zephyr/drivers/gpio.h>
+#include <zephyr/drivers/pwm.h>
+#include <zephyr/drivers/sensor.h>
+#include <zephyr/drivers/uart.h>
 
-#include <bluetooth/bluetooth.h>
-#include <bluetooth/conn.h>
-#include <bluetooth/gatt.h>
-#include <bluetooth/hci.h>
-#include <bluetooth/uuid.h>
-#include <bluetooth/services/bas.h>
-#include <bluetooth/crypto.h>
-#include <settings/settings.h>
-
-#include <mgmt/mcumgr/smp_bt.h>
-#include "os_mgmt/os_mgmt.h"
-#include "img_mgmt/img_mgmt.h"
+#include <zephyr/bluetooth/bluetooth.h>
+#include <zephyr/bluetooth/conn.h>
+#include <zephyr/bluetooth/gatt.h>
+#include <zephyr/bluetooth/hci.h>
+#include <zephyr/bluetooth/uuid.h>
+#include <zephyr/bluetooth/services/bas.h>
+#include <zephyr/bluetooth/crypto.h>
+#include <zephyr/settings/settings.h>
 
 #include "battery.h"
 #include "kx134.h"
@@ -125,12 +122,8 @@ static const char *const state_strings[] = {
 /* file system things */
 #define MAX_PATH_LEN 150
 
-#if CONFIG_DISK_DRIVER_FLASH
-#include <storage/flash_map.h>
-#endif
-
 #if CONFIG_FILE_SYSTEM_LITTLEFS
-#include <fs/littlefs.h>
+#include <zephyr/fs/littlefs.h>
 //FS_LITTLEFS_DECLARE_DEFAULT_CONFIG(storage);
 FS_LITTLEFS_DECLARE_CUSTOM_CONFIG(storage, 32, 32, 64, 16);
 #endif
@@ -244,6 +237,26 @@ static const struct bt_data sd[] = {
     BT_DATA(BT_DATA_NAME_COMPLETE, DEVICE_NAME, DEVICE_NAME_LEN),
 };
 
+/*
+ * Connectable advertising, 100-150 ms. Advertising stops when a phone
+ * connects; recycled() starts it again once a connection object is free,
+ * so a second phone can connect (CONFIG_BT_MAX_CONN=2) and the DataDisc is
+ * visible again after a disconnect.
+ */
+static void advertising_start(void) {
+  int err = bt_le_adv_start(BT_LE_ADV_CONN_FAST_2, ad, ARRAY_SIZE(ad), sd, ARRAY_SIZE(sd));
+
+  if (err == -EALREADY) {
+    return;
+  }
+  if (err) {
+    LOG_ERR("Advertising failed to start (err %d)\n", err);
+    return;
+  }
+
+  LOG_INF("Advertising successfully started\n");
+}
+
 static void connected(struct bt_conn *conn, uint8_t err) {
   if (err) {
     LOG_ERR("Connection failed (err %u)\n", err);
@@ -263,9 +276,14 @@ static void disconnected(struct bt_conn *conn, uint8_t reason) {
 	}
 }
 
+static void recycled(void) {
+  advertising_start();
+}
+
 BT_CONN_CB_DEFINE(conn_callbacks) = {
     .connected = connected,
-    .disconnected = disconnected
+    .disconnected = disconnected,
+    .recycled = recycled,
 };
 
 
@@ -273,15 +291,18 @@ BT_CONN_CB_DEFINE(conn_callbacks) = {
  * Pairing
  *
  * The firmware update (SMP) service needs an authenticated, bonded link
- * (CONFIG_MCUMGR_SMP_BT_AUTHEN). DataDisc has no display or buttons, so it
- * pairs as a "display" device with a fixed 6-digit passkey: generated at
+ * (CONFIG_MCUMGR_TRANSPORT_BT_PERM_RW_AUTHEN). DataDisc has no display or
+ * buttons, so it pairs as a "display" device with a fixed 6-digit passkey,
+ * given to the stack by auth_app_passkey() (CONFIG_BT_APP_PASSKEY): generated at
  * random once per device, kept in settings, and written to PAIRING.TXT on
  * the USB drive. Only someone with the device and a USB cable can read it.
  */
 #define PAIRING_FILE_NAME "PAIRING.TXT"
 #define PASSKEY_MAX 999999U
 
-static uint32_t pairing_passkey = BT_PASSKEY_INVALID;
+#define PASSKEY_NONE UINT32_MAX
+
+static uint32_t pairing_passkey = PASSKEY_NONE;
 
 static int datadisc_settings_set(const char *name, size_t len,
                                  settings_read_cb read_cb, void *cb_arg) {
@@ -323,7 +344,7 @@ static int pairing_passkey_init(void) {
     LOG_INF("Generated a new pairing passkey");
   }
 
-  return bt_passkey_set(pairing_passkey);
+  return 0;
 }
 
 /* Write the passkey to the USB drive. Call with the file system mounted. */
@@ -373,6 +394,15 @@ static void auth_passkey_display(struct bt_conn *conn, unsigned int passkey) {
   LOG_INF("Pairing: enter the passkey from " PAIRING_FILE_NAME " on the phone");
 }
 
+/* The passkey the phone must enter; always the one in PAIRING.TXT. */
+static uint32_t auth_app_passkey(struct bt_conn *conn) {
+  ARG_UNUSED(conn);
+
+  // Without a stored passkey, let the stack pick a random one: pairing
+  // then fails, as no one can know it
+  return pairing_passkey <= PASSKEY_MAX ? pairing_passkey : BT_PASSKEY_RAND;
+}
+
 static void auth_cancel(struct bt_conn *conn) {
   ARG_UNUSED(conn);
 
@@ -382,6 +412,7 @@ static void auth_cancel(struct bt_conn *conn) {
 static const struct bt_conn_auth_cb auth_cb = {
   .passkey_display = auth_passkey_display,
   .cancel = auth_cancel,
+  .app_passkey = auth_app_passkey,
 };
 
 static void pairing_complete(struct bt_conn *conn, bool bonded) {
@@ -405,15 +436,9 @@ static void datadisc_bt_init() {
   int err;
 
   LOG_INF("build time: " __DATE__ " " __TIME__ "\n");
-  os_mgmt_register_group();
-  img_mgmt_register_group();
 
-  err = smp_bt_register();
-  if (err) {
-    LOG_ERR("BLE: smp bt register failed (err %d)\n", err);
-    return;
-  }
-
+  // The mcumgr command groups and the SMP Bluetooth service register
+  // themselves (CONFIG_MCUMGR_GRP_*, CONFIG_MCUMGR_TRANSPORT_BT)
   err = bt_enable(NULL);
   if (err) {
     LOG_ERR("Bluetooth init failed (err %d)\n", err);
@@ -443,13 +468,7 @@ static void datadisc_bt_init() {
     LOG_ERR("Failed to register auth info callbacks (err %d)", err);
   }
 
-  err = bt_le_adv_start(BT_LE_ADV_CONN, ad, ARRAY_SIZE(ad), sd, ARRAY_SIZE(sd));
-  if (err) {
-    LOG_ERR("Advertising failed to start (err %d)\n", err);
-    return;
-  }
-
-  LOG_INF("Advertising successfully started\n");
+  advertising_start();
 }
 
 
@@ -457,14 +476,6 @@ static void datadisc_bt_init() {
 *   Utility Functions
 *
 ****************************************************************/
-/*
- * Single-precision version of sensor_value_to_double(): the FPU only does
- * single precision, and samples are stored as float anyway.
- */
-static inline float sensor_value_to_float(const struct sensor_value *val) {
-  return (float)val->val1 + (float)val->val2 / 1000000.0f;
-}
-
 static inline float magnitude(const datalog_msgq_item_t *item) {
   return sqrtf(item->data_x*item->data_x + item->data_y*item->data_y + item->data_z*item->data_z);
 }
@@ -512,7 +523,7 @@ static int setup_flash(struct fs_mount_t *mnt, bool erase)
   unsigned int id;
   const struct flash_area *pfa;
 
-  mnt->storage_dev = (void *)FLASH_AREA_ID(storage_partition);
+  mnt->storage_dev = (void *)PARTITION_ID(fat_partition);
   id = (uintptr_t)mnt->storage_dev;
 
   rc = flash_area_open(id, &pfa);
@@ -868,8 +879,8 @@ K_THREAD_DEFINE(led_control_id, STACKSIZE, led_control_thread,
 /********************************************
  * Accelerometers
  ********************************************/
-#define ACCEL_ALPHA_DEVICE DT_LABEL(DT_INST(0, kionix_kx134_1211))
-#define ACCEL_BETA_DEVICE DT_LABEL(DT_INST(1, kionix_kx134_1211))
+#define ACCEL_ALPHA_NODE DT_NODELABEL(kx134alpha)
+#define ACCEL_BETA_NODE  DT_NODELABEL(kx134beta)
 
 /* Unique IDs to carry into CSV */
 #define ACCEL_ALPHA_ID  0x1A;
@@ -896,7 +907,7 @@ void accel_alpha_drdy_thread(void *p1, void *p2, void *p3) {
 
   wait_for_init();
 
-  const struct device *dev = device_get_binding(ACCEL_ALPHA_DEVICE);
+  const struct device *dev = DEVICE_DT_GET(ACCEL_ALPHA_NODE);
   datalog_msgq_item_t msgq_item;
   struct sensor_value acc_xyz[3];
   
@@ -911,27 +922,12 @@ void accel_alpha_drdy_thread(void *p1, void *p2, void *p3) {
 
   uint32_t prev_time = 0;
 
-  if (!dev) {
-    LOG_ERR("Devicetree has no kionix,kx134-1211 node");
-    return;
-  }
   if (!device_is_ready(dev)) {
     LOG_ERR("Device %s is not ready", (dev->name));
     return;
   }
 
-  struct sensor_trigger trig = {
-      .type = SENSOR_TRIG_DATA_READY,
-      .chan = SENSOR_CHAN_ACCEL_XYZ,
-  };
-
-  if (sensor_trigger_set(dev, &trig, accel_alpha_drdy_trigger_handler)) {
-    LOG_ERR("Could not set trigger");
-    return;
-  }
-
-  struct kx134_data *drv_data = dev->data;
-  LOG_INF("dev: %p, cb: %p", dev, drv_data->drdy_handler);
+  /* Data-ready is turned on only while logging: see sensors_drdy_enable() */
 
   msgq_item.id = ACCEL_ALPHA_ID;
   msgq_item.length = 18; // Number of bytes saved to log
@@ -994,12 +990,8 @@ void accel_alpha_tap_thread(void *p1, void *p2, void *p3) {
 
   wait_for_init();
 
-  const struct device *dev = device_get_binding(ACCEL_ALPHA_DEVICE);
+  const struct device *dev = DEVICE_DT_GET(ACCEL_ALPHA_NODE);
 
-  if (!dev) {
-    LOG_ERR("Devicetree has no kionix,kx134-1211 node");
-    return;
-  }
   if (!device_is_ready(dev)) {
     LOG_ERR("Device %s is not ready", (dev->name));
     return;
@@ -1048,7 +1040,7 @@ void accel_beta_drdy_thread(void *p1, void *p2, void *p3) {
 
   wait_for_init();
 
-  const struct device *dev = device_get_binding(ACCEL_BETA_DEVICE);
+  const struct device *dev = DEVICE_DT_GET(ACCEL_BETA_NODE);
   datalog_msgq_item_t msgq_item;
   struct sensor_value acc_xyz[3];
 
@@ -1063,27 +1055,12 @@ void accel_beta_drdy_thread(void *p1, void *p2, void *p3) {
 
   uint32_t prev_time = 0;
 
-  if (!dev) {
-    LOG_ERR("Devicetree has no kionix,kx134-1211 node");
-    return;
-  }
   if (!device_is_ready(dev)) {
     LOG_ERR("Device %s is not ready", (dev->name));
     return;
   }
 
-  struct sensor_trigger trig = {
-      .type = SENSOR_TRIG_DATA_READY,
-      .chan = SENSOR_CHAN_ACCEL_XYZ,
-  };
-
-  if (sensor_trigger_set(dev, &trig, accel_beta_drdy_trigger_handler)) {
-    LOG_ERR("Could not set trigger");
-    return;
-  }
-
-  struct kx134_data *drv_data = dev->data;
-  LOG_INF("dev: %p, cb: %p", dev, drv_data->drdy_handler);
+  /* Data-ready is turned on only while logging: see sensors_drdy_enable() */
 
   msgq_item.id = ACCEL_BETA_ID;
   msgq_item.length = 18; // Number of bytes saved to log
@@ -1134,7 +1111,7 @@ void accel_beta_idle_trigger_handler(const struct device *dev, const struct sens
 
   ARG_UNUSED(dev);
 
-  if (trigger->type == KX134_SENSOR_TRIG_IDLE) {
+  if ((int)trigger->type == KX134_SENSOR_TRIG_IDLE) {
     k_sem_give(&sem_accel_beta_idle);
     return;
   }
@@ -1146,12 +1123,8 @@ void accel_beta_idle_thread(void *p1, void *p2, void *p3) {
 
   wait_for_init();
 
-  const struct device *dev = device_get_binding(ACCEL_BETA_DEVICE);
+  const struct device *dev = DEVICE_DT_GET(ACCEL_BETA_NODE);
 
-  if (!dev) {
-    LOG_ERR("Devicetree has no kionix,kx134-1211 node");
-    return;
-  }
   if (!device_is_ready(dev)) {
     LOG_ERR("Device %s is not ready", (dev->name));
     return;
@@ -1187,7 +1160,7 @@ K_THREAD_DEFINE(accel_beta_idle_id, STACKSIZE, accel_beta_idle_thread,
 /********************************************
  * Magnetometer
  ********************************************/
-#define MAGN_DEVICE DT_LABEL(DT_INST(0, rohm_bm1422agmv))
+#define MAGN_NODE DT_NODELABEL(bm1422)
 
 /* Unique IDs to carry into log */
 #define MAGN_ID  0x3C;
@@ -1208,28 +1181,16 @@ void magn_thread(void *p1, void *p2, void *p3) {
 
   wait_for_init();
 
-  const struct device *dev = device_get_binding(MAGN_DEVICE);
+  const struct device *dev = DEVICE_DT_GET(MAGN_NODE);
   datalog_msgq_item_t msgq_item;
   struct sensor_value magn_xyz[3];
 
-  if (!dev) {
-    LOG_ERR("Devicetree has no rohm,bm1422agmv node");
-    return;
-  }
   if (!device_is_ready(dev)) {
     LOG_ERR("Device %s is not ready", (dev->name));
     return;
   }
 
-  struct sensor_trigger trig = {
-      .type = SENSOR_TRIG_DATA_READY,
-      .chan = SENSOR_CHAN_MAGN_XYZ,
-  };
-
-  if (sensor_trigger_set(dev, &trig, magn_trigger_handler)) {
-    LOG_ERR("Could not set trigger");
-    return;
-  }
+  /* Data-ready is turned on only while logging: see sensors_drdy_enable() */
 
   msgq_item.id = MAGN_ID;
   msgq_item.length = 18; // Number of bytes saved to log
@@ -1309,6 +1270,67 @@ K_THREAD_DEFINE(runtime_compute_id, STACKSIZE, runtime_compute_thread,
  * Q-SPI FLASH
  ********************************************/
 /*
+ * The log is written in whole 4 KB blocks and synced about once a second.
+ * The USB drive's flash layer caches one 4 KB erase page, so every sync
+ * rewrites the data page, a FAT page and the directory page (an erase and a
+ * program each). Syncing every 4 KB, as before, cost about 130 ms per 4 KB:
+ * after hard motion the writer fell behind and the queues filled, so all
+ * sensors lost samples in bursts. Whole, block-aligned writes also go
+ * straight to the disk instead of through FatFs's sector buffer.
+ *
+ * If power is lost during a log, up to about a second of data (plus the
+ * block not yet written) is lost; the rest of the file stays readable.
+ */
+#define LOG_BLOCK_SIZE 4096
+#define LOG_SYNC_INTERVAL_MS 1000
+
+static uint8_t log_block[LOG_BLOCK_SIZE];
+static size_t log_block_len;
+
+/* Write the buffered bytes. -ENOSPC if the volume is full. */
+static int log_block_write(struct fs_file_t *file) {
+  ssize_t rc;
+
+  if (log_block_len == 0) {
+    return 0;
+  }
+  rc = fs_write(file, log_block, log_block_len);
+  if (rc < 0) {
+    return rc;
+  }
+  if ((size_t)rc < log_block_len) {
+    // FAT returns a short write, not an error, when the volume is full
+    return -ENOSPC;
+  }
+  log_block_len = 0;
+  return 0;
+}
+
+/* Add bytes to the log, writing each block as it fills. */
+static int log_append(struct fs_file_t *file, const void *data, size_t len, bool *written) {
+  const uint8_t *src = data;
+
+  while (len > 0) {
+    size_t n = MIN(len, LOG_BLOCK_SIZE - log_block_len);
+
+    memcpy(&log_block[log_block_len], src, n);
+    log_block_len += n;
+    src += n;
+    len -= n;
+
+    if (log_block_len == LOG_BLOCK_SIZE) {
+      int rc = log_block_write(file);
+
+      if (rc < 0) {
+        return rc;
+      }
+      *written = true;
+    }
+  }
+  return 0;
+}
+
+/*
  * Log writer. Waits for main() to give log_start_sem, writes one log, then
  * posts EVT_LOG_CLOSED and waits for the next start. It never changes the
  * state itself: to end a log early it posts EVT_STOP_LOG.
@@ -1320,8 +1342,9 @@ void spi_flash_thread(void *p1, void *p2, void *p3) {
   bool file_open;
   bool stop_requested;
   int rc;
-  uint16_t data_size;
+  bool unsynced;
   int64_t log_start_ms;
+  int64_t last_sync_ms;
   uint8_t buffer[20];
   uint8_t latest_fname[20];
   uint8_t oldest_fname[20];
@@ -1334,7 +1357,8 @@ void spi_flash_thread(void *p1, void *p2, void *p3) {
     log_start_ms = k_uptime_get();
     file_open = false;
     stop_requested = false;
-    data_size = 0;
+    unsynced = false;
+    log_block_len = 0;
     for (int i = 0; i < SRC_COUNT; i++) {
       atomic_clear(&dropped_samples[i]);
     }
@@ -1370,19 +1394,14 @@ void spi_flash_thread(void *p1, void *p2, void *p3) {
     }
     file_open = true;
 
-    snprintf(buffer, 5, "DDL\n");
-
-    rc = fs_write(&file, buffer, strlen(buffer));
+    // The header goes through the block buffer too, so that every block
+    // written starts at a multiple of 4 KB in the file
+    rc = log_append(&file, "DDL\n", 4, &unsynced);
     if (rc < 0) {
-      LOG_ERR("FAIL: write %s: %d\n", (buffer), rc);
+      LOG_ERR("FAIL: write header: %d\n", rc);
       goto out;
     }
-
-    rc = fs_sync(&file);
-    if (rc < 0) {
-      LOG_ERR("FAIL: sync %s: %d\n", (latest_fname), rc);
-      goto out;
-    }
+    last_sync_ms = k_uptime_get();
 
     while (1) {
 
@@ -1394,26 +1413,25 @@ void spi_flash_thread(void *p1, void *p2, void *p3) {
         memcpy(buffer+2, &data_item.timestamp, sizeof(data_item.timestamp));
         memcpy(buffer+2+sizeof(data_item.timestamp), &data_item.data_x, data_item.length - 6);
 
-        rc = fs_write(&file, buffer, data_item.length);
+        rc = log_append(&file, buffer, data_item.length, &unsynced);
+        if (rc == -ENOSPC) {
+          LOG_WRN("Storage full, stopping log");
+          goto out;
+        }
         if (rc < 0) {
           LOG_ERR("FAIL: write %s: %d\n", (latest_fname), rc);
           goto out;
         }
-        if (rc < data_item.length) {
-          // FAT returns a short write, not an error, when the volume is full
-          LOG_WRN("Storage full, stopping log");
+      }
+
+      if (unsynced && k_uptime_get() - last_sync_ms >= LOG_SYNC_INTERVAL_MS) {
+        rc = fs_sync(&file);
+        if (rc < 0) {
+          LOG_ERR("FAIL: sync %s: %d\n", (latest_fname), rc);
           goto out;
         }
-        data_size += data_item.length;
-
-        if (data_size >= 4096) {
-          rc = fs_sync(&file);
-          if (rc < 0) {
-            LOG_ERR("FAIL: sync %s: %d\n", (latest_fname), rc);
-            goto out;
-          }
-          data_size = 0;
-        }
+        unsynced = false;
+        last_sync_ms = k_uptime_get();
       }
 
       // Once main() has left LOG, no new samples are queued: finish when
@@ -1435,8 +1453,14 @@ void spi_flash_thread(void *p1, void *p2, void *p3) {
 
   out:
     if (file_open) {
-      snprintf(buffer, 5, "EOF\n");
-      rc = fs_write(&file, buffer, strlen(buffer));
+      // Nothing more fits if the volume is full; the file is still closed
+      rc = log_append(&file, "EOF\n", 4, &unsynced);
+      if (rc == 0) {
+        rc = log_block_write(&file);
+      }
+      if (rc < 0) {
+        LOG_WRN("Could not finish %s: %d", (latest_fname), rc);
+      }
 
       rc = fs_close(&file);
       LOG_INF("%s close: %d\n", (latest_fname), rc);
@@ -1474,7 +1498,8 @@ extern void uart_ctl_thread(void) {
   uint32_t dtr = 0;
 
   dev = DEVICE_DT_GET(DT_CHOSEN(zephyr_shell_uart));
-  if (!device_is_ready(dev) || usb_enable(NULL)) {
+  // USB itself is enabled by main()
+  if (!device_is_ready(dev)) {
     return;
   }
 
@@ -1569,6 +1594,43 @@ SHELL_CMD_REGISTER(reboot, NULL, "Reboot device", cmd_reboot);
 *   Main
 *
 ****************************************************************/
+/*
+ * Turn the data-ready interrupts of both accelerometers and the magnetometer
+ * on or off. They are only needed while logging: at 1600 Hz the two
+ * accelerometers alone kept the CPU busy all the time, which stopped it from
+ * sleeping and starved Bluetooth (the sensor driver threads are cooperative).
+ * Double tap and idle detection use the sensors' other interrupt pin and keep
+ * working either way.
+ */
+static void sensors_drdy_enable(bool on) {
+  static const struct sensor_trigger accel_trig = {
+      .type = SENSOR_TRIG_DATA_READY,
+      .chan = SENSOR_CHAN_ACCEL_XYZ,
+  };
+  static const struct sensor_trigger magn_trig = {
+      .type = SENSOR_TRIG_DATA_READY,
+      .chan = SENSOR_CHAN_MAGN_XYZ,
+  };
+  const struct {
+    const struct device *dev;
+    const struct sensor_trigger *trig;
+    sensor_trigger_handler_t handler;
+  } drdy[] = {
+      {DEVICE_DT_GET(ACCEL_ALPHA_NODE), &accel_trig, accel_alpha_drdy_trigger_handler},
+      {DEVICE_DT_GET(ACCEL_BETA_NODE), &accel_trig, accel_beta_drdy_trigger_handler},
+      {DEVICE_DT_GET(MAGN_NODE), &magn_trig, magn_trigger_handler},
+  };
+
+  for (size_t i = 0; i < ARRAY_SIZE(drdy); i++) {
+    if (!device_is_ready(drdy[i].dev)) {
+      continue;
+    }
+    if (sensor_trigger_set(drdy[i].dev, drdy[i].trig, on ? drdy[i].handler : NULL)) {
+      LOG_ERR("Could not turn %s data-ready %s", drdy[i].dev->name, on ? "on" : "off");
+    }
+  }
+}
+
 /* Only called from main(): the one place datadisc_state changes. */
 static void set_state(Machine_State new_state) {
   Machine_State old_state = get_state();
@@ -1577,24 +1639,96 @@ static void set_state(Machine_State new_state) {
     return;
   }
 
+  // Sample only while logging
+  if (new_state == LOG) {
+    sensors_drdy_enable(true);
+  } else if (old_state == LOG) {
+    sensors_drdy_enable(false);
+  }
+
   atomic_set(&datadisc_state, new_state);
   k_sem_give(&led_wake_sem);
   LOG_INF("State changed from %s to %s.\n",
           state_strings[old_state], state_strings[new_state]);
 }
 
+/*
+ * USB drive (mass storage) with the USB device stack "next". Same USB IDs
+ * and names as the earlier firmware, so hosts see the same device.
+ */
+#define DATADISC_USB_VID 0x2FE3
+#define DATADISC_USB_PID 0x0100
+#define DATADISC_USB_MAX_POWER 50  /* in 2 mA units: 100 mA */
+
+USBD_DEVICE_DEFINE(datadisc_usbd, DEVICE_DT_GET(DT_NODELABEL(zephyr_udc0)),
+                   DATADISC_USB_VID, DATADISC_USB_PID);
+
+USBD_DESC_LANG_DEFINE(datadisc_lang);
+USBD_DESC_MANUFACTURER_DEFINE(datadisc_mfr, "ZEPHYR");
+USBD_DESC_PRODUCT_DEFINE(datadisc_product, "DataDisc");
+USBD_DESC_CONFIG_DEFINE(datadisc_fs_cfg_desc, "FS Configuration");
+USBD_CONFIGURATION_DEFINE(datadisc_fs_config, USB_SCD_SELF_POWERED,
+                          DATADISC_USB_MAX_POWER, &datadisc_fs_cfg_desc);
+
+/* The FAT drive: disk "NAND" is the msc_disk0 node in the board devicetree */
+USBD_DEFINE_MSC_LUN(nand, "NAND", "ZEPHYR", "ZEPHYR USB DISK", "0.01");
+
+static bool usb_ready;  /* usbd_init() succeeded */
+
 /* True when USB power (VBUS) is present, whether or not USB is enabled. */
 static bool usb_vbus_present(void) {
   return nrf_usbreg_status_get(NRF_USBREGULATOR) & NRF_USBREG_STATUS_VBUSDETECT_MASK;
 }
 
-static void usb_status_cb(enum usb_dc_status_code status, const uint8_t *param) {
-  ARG_UNUSED(param);
+static void usb_msg_cb(struct usbd_context *const ctx, const struct usbd_msg *msg) {
+  ARG_UNUSED(ctx);
 
-  if (status == USB_DC_CONNECTED || status == USB_DC_DISCONNECTED) {
-    // main() checks the actual VBUS state, so events from usb_disable()
-    // and usb_enable() during an erase don't count as a plug-in
+  if (msg->type == USBD_MSG_VBUS_READY || msg->type == USBD_MSG_VBUS_REMOVED) {
+    // main() enables or disables USB and checks the actual VBUS state
     post_event(EVT_USB_POWER, IDLE);
+  }
+}
+
+static int usb_setup(void) {
+  int err;
+
+  err = usbd_add_descriptor(&datadisc_usbd, &datadisc_lang);
+  if (!err) {
+    err = usbd_add_descriptor(&datadisc_usbd, &datadisc_mfr);
+  }
+  if (!err) {
+    err = usbd_add_descriptor(&datadisc_usbd, &datadisc_product);
+  }
+  if (!err) {
+    err = usbd_add_configuration(&datadisc_usbd, USBD_SPEED_FS, &datadisc_fs_config);
+  }
+  if (!err) {
+    err = usbd_register_all_classes(&datadisc_usbd, USBD_SPEED_FS, 1, NULL);
+  }
+  if (!err) {
+    usbd_device_set_code_triple(&datadisc_usbd, USBD_SPEED_FS, 0, 0, 0);
+    usbd_self_powered(&datadisc_usbd, true);
+    err = usbd_msg_register_cb(&datadisc_usbd, usb_msg_cb);
+  }
+  if (!err) {
+    err = usbd_init(&datadisc_usbd);
+  }
+
+  usb_ready = (err == 0);
+  return err;
+}
+
+/* Show the USB drive to the host (connect) or take it away (disconnect). */
+static void usb_drive_set(bool on) {
+  int err;
+
+  if (!usb_ready) {
+    return;
+  }
+
+  err = on ? usbd_enable(&datadisc_usbd) : usbd_disable(&datadisc_usbd);
+  if (err && err != -EALREADY) {
+    LOG_ERR("Failed to %s USB: %d", on ? "enable" : "disable", err);
   }
 }
 
@@ -1604,10 +1738,7 @@ static void erase_storage(void) {
   set_state(ERASE);
 
   // Make sure the host is not using the drive while it is erased
-  err = usb_disable();
-  if (err != 0) {
-    LOG_ERR("Failed to disable USB: %d", err);
-  }
+  usb_drive_set(false);
   k_msleep(500);
 
   // Unmount before erasing so the file system is recreated cleanly
@@ -1618,10 +1749,7 @@ static void erase_storage(void) {
   setup_disk(true);
   write_pairing_file();
 
-  err = usb_enable(usb_status_cb);
-  if (err != 0) {
-    LOG_ERR("Failed to enable USB: %d", err);
-  }
+  usb_drive_set(usb_vbus_present());
 
   // Ignore anything requested while erasing, such as taps from handling
   k_msgq_purge(&state_evt_msgq);
@@ -1629,7 +1757,7 @@ static void erase_storage(void) {
   set_state(IDLE);
 }
 
-void main(void) {
+int main(void) {
 
   int err;
   state_event_t evt;
@@ -1654,13 +1782,15 @@ void main(void) {
   // window): that is not a new plug-in, so don't reboot for it
   vbus_present = usb_vbus_present();
 
-  err = usb_enable(usb_status_cb);
+  err = usb_setup();
   if (err != 0) {
     // Keep running: logging works without USB
-    LOG_ERR("Failed to enable USB: %d", err);
+    LOG_ERR("Failed to set up USB: %d", err);
   } else {
     LOG_INF("USB mass storage setup complete.\n");
   }
+  // The drive is only connected while USB power is present
+  usb_drive_set(vbus_present || !usbd_can_detect_vbus(&datadisc_usbd));
 
   // Leave INIT and wake every thread waiting in wait_for_init()
   set_state(IDLE);
@@ -1754,10 +1884,14 @@ void main(void) {
 
       vbus_present = vbus_now;
       if (!plugged_in) {
+        if (!vbus_now) {
+          usb_drive_set(false);
+        }
         break;
       }
       if (get_state() != IDLE || writer_busy) {
         LOG_INF("USB connected while busy: not rebooting for USB update");
+        usb_drive_set(true);
         break;
       }
       // MCUboot offers a USB firmware update for a few seconds after

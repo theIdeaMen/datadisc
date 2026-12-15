@@ -6,18 +6,18 @@
 
 #define DT_DRV_COMPAT rohm_bm1422agmv
 
-#include <init.h>
-#include <kernel.h>
+#include <zephyr/init.h>
+#include <zephyr/kernel.h>
 #include <stdlib.h>
 #include <string.h>
 
-#include <drivers/gpio.h>
-#include <drivers/i2c.h>
-#include <drivers/sensor.h>
+#include <zephyr/drivers/gpio.h>
+#include <zephyr/drivers/i2c.h>
+#include <zephyr/drivers/sensor.h>
 
-#include <logging/log.h>
-#include <sys/__assert.h>
-#include <sys/printk.h>
+#include <zephyr/logging/log.h>
+#include <zephyr/sys/__assert.h>
+#include <zephyr/sys/printk.h>
 
 #include "bm1422.h"
 

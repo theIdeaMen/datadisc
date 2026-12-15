@@ -2,6 +2,69 @@
  DataDisc v2 Based on Zephyr OS and running on nRF5340
 
 ![DataDisc v2](/hardware/3d_view.jpg)
+
+## Building the firmware
+
+The firmware builds with [nRF Connect SDK](https://www.nordicsemi.com/Products/Development-software/nRF-Connect-SDK)
+**v3.4.3** (Zephyr 4.4). Install the SDK and its toolchain with nRF Connect for
+VS Code, or with `nrfutil sdk-manager install v3.4.3`.
+
+The board is `datadisc_nrf5340` (in `boards/datadisc/`). Build for the
+application core; sysbuild builds the other images with it: MCUboot, the
+network core bootloader (b0n) and the Bluetooth controller (`ipc_radio`).
+From a shell with the toolchain set up (for example `nrfutil sdk-manager
+toolchain launch --ncs-version v3.4.3 --shell`), in this folder:
+
+```bash
+export ZEPHYR_BASE=<ncs>/zephyr
+west build -b datadisc_nrf5340/nrf5340/cpuapp -d build . -- -DBOARD_ROOT=$PWD
+```
+
+On Windows, run it from the drive the project is on (west fails on paths
+across drives), and pass the board root with forward slashes, for example
+`-DBOARD_ROOT=D:/Projects/datadisc`.
+
+Files in `build/`:
+
+| File | What it is |
+| --- | --- |
+| `merged_datadisc_nrf5340_nrf5340_cpuapp.hex` | Application core: MCUboot and the signed app |
+| `merged_datadisc_nrf5340_nrf5340_cpunet.hex` | Network core: b0n, its key data and the Bluetooth controller |
+| `datadisc/zephyr/zephyr.signed.bin` | App update, for USB or Bluetooth |
+| `dfu_application.zip` | The app update as a package, for the nRF Connect Device Manager app |
+
+The network core (Bluetooth controller) is updated with a programmer only:
+see "Flashing with a programmer". The SDK also builds
+`signed_by_mcuboot_and_b0_ipc_radio.bin`, a network core update file: don't
+send it over USB or Bluetooth. MCUboot only recognises a network core update
+when the network core has its own update slot, which this layout doesn't
+have. It refuses the file as an app: sent over USB, MCUboot waits in the
+updater for an app; sent over Bluetooth, it erases the file and keeps the
+current app.
+
+Flash memory layout (set in the board devicetree, the same as in firmware
+built with NCS v2.1.0): MCUboot `0x0`–`0x14000`, the app `0x14000`–`0x88000`,
+the update slot `0x88000`–`0xFC000`, and the Bluetooth settings (bonds and
+the pairing passkey) `0xFC000`–`0xFE000`. The 4 MB external flash holds the
+USB drive.
+
+### Flashing with a programmer
+
+Close VS Code (nRF Connect holds the J-Link) and flash both cores. To keep the
+pairing passkey and bonds, erase only up to `0xFC000` on the application core
+instead of erasing the whole chip:
+
+```bash
+nrfjprog --coprocessor CP_APPLICATION --erasepage 0x0-0xFC000
+nrfjprog --coprocessor CP_APPLICATION --program build/merged_datadisc_nrf5340_nrf5340_cpuapp.hex --verify
+nrfjprog --coprocessor CP_NETWORK --program build/merged_datadisc_nrf5340_nrf5340_cpunet.hex --chiperase --verify
+nrfjprog --reset
+```
+
+A DataDisc running firmware built with NCS v2.1.0 needs this once: the
+bootloaders and the link between the cores changed, so update both cores
+with a programmer rather than over USB or Bluetooth.
+
 ## Reading log files
 
 DataDisc saves each logging session to `latest.ddl` on its USB drive, and the
@@ -30,6 +93,25 @@ The passkey stays the same across reboots and is rewritten to `PAIRING.TXT`
 on every boot and after an erase. The DataDisc remembers its two most recent
 phones; pairing a third replaces the oldest.
 
+A paired Windows PC reconnects to the DataDisc by itself (to show its battery
+level). While it is connected, the DataDisc doesn't advertise, so other
+devices can't find it: remove the DataDisc in Windows' Bluetooth settings when
+you no longer need it there.
+
+### Firmware update over Bluetooth
+
+Use the nRF Connect Device Manager app with `dfu_application.zip`, or a PC
+tool such as [smpmgr](https://github.com/intercreate/smpmgr) with
+`zephyr.signed.bin`:
+
+```bash
+smpmgr --ble <DataDisc address> upgrade build/datadisc/zephyr/zephyr.signed.bin
+```
+
+The new app goes into the update slot; after the reset MCUboot swaps it in
+and the app confirms itself once it starts. If it never gets that far,
+MCUboot goes back to the old one at the next reset.
+
 ## Firmware signing key
 
 MCUboot only installs firmware signed with your key, for both the app core and
@@ -43,20 +125,22 @@ python3 <ncs>/bootloader/mcuboot/scripts/imgtool.py keygen -t ecdsa-p256 -k keys
 ```
 
 The build uses `keys/datadisc-signing.pem` automatically, or the file named by
-the `DATADISC_SIGNING_KEY` environment variable. `keys/` and `*.pem` are
+the `DATADISC_SIGNING_KEY` environment variable (or `-DDATADISC_SIGNING_KEY=`
+on the `west build` command line). `sysbuild/CMakeLists.txt` passes it to
+MCUboot and to the network core bootloader. `keys/` and `*.pem` are
 git-ignored: **never commit the key, and keep a backup**. If you lose it you
 can no longer update DataDiscs over Bluetooth, only by reflashing them with a
 programmer.
 
 Devices only learn the key when their bootloaders are flashed, so after
-creating or changing the key, flash `merged_domains.hex` once with a
-programmer. After that, updates over Bluetooth must be signed with the same
-key.
+creating or changing the key, flash both merged hex files once with a
+programmer (see "Flashing with a programmer"). After that, updates over
+Bluetooth must be signed with the same key.
 
 ## Firmware update over USB
 
 MCUboot appears as a USB firmware-update device ("DataDisc Updater",
-`2fe3:0100`) for 5 seconds after every reset, then starts the app. When you
+`2fe3:0101`) for 5 seconds after every reset, then starts the app. When you
 plug USB into an idle DataDisc, the app reboots so that window opens; while
 logging it doesn't, so plug in again after the log ends. The log drive appears
 about 5 seconds later than before.
@@ -67,16 +151,22 @@ bootloader was flashed with this setup at least once, using a programmer.
 1. Install [dfu-util](https://dfu-util.sourceforge.net/). On Windows, the
    updater also needs the WinUSB driver once: in
    [Zadig](https://zadig.akeo.ie/), choose *Device → Create New Device*, enter
-   USB ID `2FE3` `0100`, select *WinUSB* and click *Install Driver*.
-2. Start the update, then plug in the DataDisc. `--wait` waits for it to appear:
+   USB ID `2FE3` `0101`, select *WinUSB* and click *Install Driver*. (The
+   log drive uses `2FE3` `0100`: leave its driver alone.)
+2. Start the update, then plug in the DataDisc. `-w` waits for it to appear
+   (use `-w`: the Windows build of dfu-util 0.11 rejects `--wait` before `-d`).
+   `-E 1` reopens the updater 1 second after it switches to update mode,
+   instead of the default 5 seconds, which is too late for MCUboot's window:
 
    ```bash
-   dfu-util --wait -d 2fe3:0100 -a 1 -D build/zephyr/app_update.bin
+   dfu-util -w -E 1 -d 2fe3:0101 -a 1 -D build/datadisc/zephyr/zephyr.signed.bin
    ```
 
-3. MCUboot checks the signature, installs the update and starts the new app,
-   which marks itself as good once it has started.
+3. The DataDisc restarts, MCUboot checks the signature and starts the new
+   app.
 
-For the network core (Bluetooth controller), use
-`build/zephyr/net_core_app_update.bin` the same way. Update one image per
-plug-in.
+The USB updater writes straight over the app; there is no copy of the old
+app to go back to. If the update is cut short, or the file isn't a signed
+DataDisc app, MCUboot doesn't start it: it stays in the updater (`2fe3:0101`)
+until you send a good app with the same command. Only app updates work
+over USB; for the network core, see "Flashing with a programmer".

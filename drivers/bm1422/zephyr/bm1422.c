@@ -6,18 +6,18 @@
 
 #define DT_DRV_COMPAT rohm_bm1422agmv
 
-#include <init.h>
-#include <kernel.h>
+#include <zephyr/init.h>
+#include <zephyr/kernel.h>
 #include <stdlib.h>
 #include <string.h>
 
-#include <drivers/sensor.h>
-#include <drivers/gpio.h>
-#include <drivers/i2c.h>
+#include <zephyr/drivers/sensor.h>
+#include <zephyr/drivers/gpio.h>
+#include <zephyr/drivers/i2c.h>
 
-#include <logging/log.h>
-#include <sys/__assert.h>
-#include <sys/printk.h>
+#include <zephyr/logging/log.h>
+#include <zephyr/sys/__assert.h>
+#include <zephyr/sys/printk.h>
 
 #include "bm1422.h"
 
@@ -382,7 +382,7 @@ uint8_t bm1422_get_kconfig_cntl2(void) {
 
 #endif /* CONFIG_BM1422_TRIGGER */
 
-static int bm1422_offset_adj(const struct device *dev) {
+static __maybe_unused int bm1422_offset_adj(const struct device *dev) {
   struct bm1422_data *data = dev->data;
   int ret;
   uint8_t wk_dat = 1;
@@ -562,7 +562,7 @@ static int bm1422_init(const struct device *dev) {
 
   data->dev = dev;
 
-  if (!device_is_ready(cfg->i2c.bus))
+  if (!i2c_is_ready_dt(&cfg->i2c))
 	{
 		LOG_ERR("I2C bus not ready!");
 		return -ENODEV;

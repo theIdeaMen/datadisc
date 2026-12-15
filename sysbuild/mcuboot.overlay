@@ -1,0 +1,28 @@
+/*
+ * Copyright (c) 2026 Griffin Adams
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * MCUboot never uses the external QSPI flash (both update slots are in
+ * internal flash). Leaving it out keeps its driver (~12 KB) out of the
+ * 80 KB MCUboot partition, which PSA Crypto already made tighter.
+ *
+ * This file replaces MCUboot's own app.overlay, so it also has to link
+ * MCUboot into boot_partition.
+ */
+
+/ {
+	chosen {
+		zephyr,code-partition = &boot_partition;
+	};
+
+	/delete-node/ msc_disk0;
+};
+
+&qspi {
+	status = "disabled";
+};
+
+&mx25u32 {
+	status = "disabled";
+};
