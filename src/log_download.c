@@ -3,7 +3,8 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  *
- * Log download over Bluetooth: rules for the mcumgr file system group.
+ * Log download over Bluetooth: rules for the mcumgr file system group, and
+ * no firmware updates or resets over Bluetooth while logging.
  *
  * mcumgr's fs_mgmt group (CONFIG_MCUMGR_GRP_FS) serves files over the SMP
  * Bluetooth service, which already needs an authenticated, bonded link
@@ -24,6 +25,16 @@
  * log writer then renames, deletes and overwrites. So after the busy period,
  * requests keep getting rc 10 until that handle is certainly closed. A
  * download cut short by a log must start again at offset 0.
+ *
+ * The same request hook also refuses firmware updates while the log files
+ * are busy (a log running, the writer finishing it, or an erase): image
+ * uploads (every chunk), image state writes (test, confirm), image erases and
+ * OS resets get rc 10. Their flash erases and writes would compete with the
+ * log writer and the sensor threads, and a reset would cut the log short.
+ * Image list, echo and the other reads still answer. Logging always wins: a
+ * log starts even mid-upload, and the next chunk gets rc 10. img_mgmt's
+ * upload state is left alone, so a client can carry on at the offset it
+ * stopped at, and a client starting again at offset 0 restarts the upload.
  */
 
 #include <string.h>
@@ -34,6 +45,7 @@
 #include <zephyr/mgmt/mcumgr/mgmt/callbacks.h>
 #include <zephyr/mgmt/mcumgr/mgmt/mgmt_defines.h>
 #include <zephyr/mgmt/mcumgr/grp/fs_mgmt/fs_mgmt_callbacks.h>
+#include <zephyr/mgmt/mcumgr/grp/os_mgmt/os_mgmt.h>
 
 #include "log_download.h"
 
@@ -68,10 +80,23 @@ static enum mgmt_cb_return deny(int32_t *rc, int32_t err) {
   return MGMT_CB_ERROR_RC;
 }
 
-/* Runs in the SMP thread for every request, before its handler */
-static enum mgmt_cb_return fs_cmd_hook(uint32_t event, enum mgmt_cb_return prev_status,
-                                       int32_t *rc, uint16_t *group, bool *abort_more,
-                                       void *data, size_t data_size) {
+/* Firmware update commands, refused while the log files are busy */
+static bool is_update_command(const struct mgmt_evt_op_cmd_arg *cmd) {
+  switch (cmd->group) {
+  case MGMT_GROUP_ID_IMAGE:
+    // Every image write: upload, state (test, confirm) and erase
+    return cmd->op == MGMT_OP_WRITE;
+  case MGMT_GROUP_ID_OS:
+    return cmd->op == MGMT_OP_WRITE && cmd->id == OS_MGMT_ID_RESET;
+  default:
+    return false;
+  }
+}
+
+/* Runs in the SMP thread for every request, before and after its handler */
+static enum mgmt_cb_return smp_cmd_hook(uint32_t event, enum mgmt_cb_return prev_status,
+                                        int32_t *rc, uint16_t *group, bool *abort_more,
+                                        void *data, size_t data_size) {
   const struct mgmt_evt_op_cmd_arg *cmd = data;
   int64_t now = k_uptime_get();
 
@@ -79,6 +104,11 @@ static enum mgmt_cb_return fs_cmd_hook(uint32_t event, enum mgmt_cb_return prev_
   ARG_UNUSED(group);
   ARG_UNUSED(abort_more);
   ARG_UNUSED(data_size);
+
+  if (event == MGMT_EVT_OP_CMD_RECV && is_update_command(cmd) && atomic_get(&files_busy)) {
+    LOG_WRN("Refused update command %u/%u while logging", cmd->group, cmd->id);
+    return deny(rc, MGMT_ERR_EBUSY);
+  }
 
   if (cmd->group != MGMT_GROUP_ID_FS) {
     return MGMT_CB_OK;
@@ -157,8 +187,8 @@ static enum mgmt_cb_return fs_access_hook(uint32_t event, enum mgmt_cb_return pr
   return MGMT_CB_OK;
 }
 
-static struct mgmt_callback fs_cmd_cb = {
-  .callback = fs_cmd_hook,
+static struct mgmt_callback smp_cmd_cb = {
+  .callback = smp_cmd_hook,
   .event_id = MGMT_EVT_OP_CMD_RECV | MGMT_EVT_OP_CMD_DONE,
 };
 
@@ -168,6 +198,6 @@ static struct mgmt_callback fs_access_cb = {
 };
 
 void log_download_init(void) {
-  mgmt_callback_register(&fs_cmd_cb);
+  mgmt_callback_register(&smp_cmd_cb);
   mgmt_callback_register(&fs_access_cb);
 }
