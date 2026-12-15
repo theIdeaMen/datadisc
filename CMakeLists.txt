@@ -18,3 +18,11 @@ project(datadisc)
 
 FILE(GLOB app_sources src/*.c)
 target_sources(app PRIVATE ${app_sources})
+
+if(CONFIG_DATADISC_CH201_BENCH)
+  # TDK's GPR-STR firmware image, from the unfinished CH201 driver
+  target_sources(app PRIVATE
+    src/ch201_bench/ch201_bench.c
+    drivers/ch201/zephyr/ch201_gprstr_fw.c)
+  target_include_directories(app PRIVATE src/ch201_bench drivers/ch201/zephyr)
+endif()

@@ -1,0 +1,25 @@
+# Copyright (c) 2026 Griffin Adams
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+  TDK InvenSense CH201 ultrasonic time-of-flight rangefinder.
+
+  The board describes the one chip as two I2C nodes: its programming
+  interface (fixed address 0x45, used while PROG is high) and the address
+  its firmware answers on once running.
+
+compatible: "tdk,ch201"
+
+include: i2c-device.yaml
+
+properties:
+  wakeup-gpios:
+    type: phandle-array
+    description: PROG pin (TOF_PROG), on the programming interface node.
+
+  irq-gpios:
+    type: phandle-array
+    description: |
+      INT pin (TOF_INT), on the application node. Bidirectional: the chip
+      signals measurements on it, and the host drives it for the RTC
+      calibration pulse.
