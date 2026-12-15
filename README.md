@@ -128,10 +128,14 @@ Bluetooth access is read-only and limited to those two files
 | Request | Answer |
 | --- | --- |
 | Download `/NAND:/latest.ddl` or `/NAND:/oldest.ddl` | The file, 2 KB per request; the first answer also has its length |
-| A log file that doesn't exist yet | rc 5 (not found) |
+| A log file that doesn't exist yet | Not found: `{"err": {"group": 8, "rc": 3}}` (fs group error 3); SMP v1 clients get rc 5 |
 | Any other file, such as `PAIRING.TXT` | rc 11 (access denied) |
 | Upload, or any other change to the files | rc 11 (access denied) |
 | Anything, while a log is being written or the storage erased | rc 10 (busy) |
+
+Clients using SMP v2, such as smpmgr, get the fs group's own error for a missing
+file; mcumgr only turns it into rc 5 for the older SMP v1. The other answers are
+plain rc values in both versions.
 
 A download that gets rc 10 partway through must start again at offset 0: the
 log that started has replaced the file. Requests can keep getting rc 10 for up to
