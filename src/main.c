@@ -220,8 +220,6 @@ static const struct battery_level_point levels[] = {
 #define DEVICE_NAME CONFIG_BT_DEVICE_NAME
 #define DEVICE_NAME_LEN (sizeof(DEVICE_NAME) - 1)
 
-static struct bt_conn *current_conn;
-
 // Set Advertisement data.
 static const struct bt_data ad[] = {
     BT_DATA_BYTES(BT_DATA_FLAGS, (BT_LE_AD_GENERAL | BT_LE_AD_NO_BREDR)),
@@ -239,15 +237,25 @@ static const struct bt_data sd[] = {
 };
 
 /*
- * Connectable advertising, 100-150 ms. Advertising stops when a phone
- * connects; recycled() starts it again once a connection object is free,
- * so a second phone can connect (CONFIG_BT_MAX_CONN=2) and the DataDisc is
- * visible again after a disconnect.
+ * Connectable advertising, 100-150 ms. The stack stops advertising when a
+ * central connects, so it is started again straight after each connection
+ * while a connection object is free (CONFIG_BT_MAX_CONN=2), and by
+ * recycled() once a disconnect frees one. Without the restart after
+ * connecting, a bonded PC or phone that reconnects in the background
+ * (Windows does, right after boot, for the battery service) hides the
+ * DataDisc from everyone else, including firmware update tools on the same
+ * PC. A failed start also frees a connection object, so recycled() restarts
+ * only after a real disconnect: otherwise a failure would retry in a loop.
  */
 static void advertising_start(void) {
   int err = bt_le_adv_start(BT_LE_ADV_CONN_FAST_2, ad, ARRAY_SIZE(ad), sd, ARRAY_SIZE(sd));
 
   if (err == -EALREADY) {
+    return;
+  }
+  if (err == -ENOMEM) {
+    // All connection objects in use: recycled() restarts it when one is freed
+    LOG_INF("Both connections in use; advertising resumes after a disconnect");
     return;
   }
   if (err) {
@@ -258,27 +266,34 @@ static void advertising_start(void) {
   LOG_INF("Advertising successfully started\n");
 }
 
+static void adv_work_handler(struct k_work *work) {
+  advertising_start();
+}
+
+static K_WORK_DEFINE(adv_work, adv_work_handler);
+static atomic_t adv_after_recycle;
+
 static void connected(struct bt_conn *conn, uint8_t err) {
   if (err) {
     LOG_ERR("Connection failed (err %u)\n", err);
+    k_work_submit(&adv_work);
     return;
   }
 
   LOG_INF("Connected\n");
-  current_conn = bt_conn_ref(conn);
+  // Not from inside the connection callback: the stack is still setting up this link
+  k_work_submit(&adv_work);
 }
 
 static void disconnected(struct bt_conn *conn, uint8_t reason) {
   LOG_INF("Disconnected (reason %u)\n", reason);
-
-	if (current_conn) {
-		bt_conn_unref(current_conn);
-		current_conn = NULL;
-	}
+  atomic_set(&adv_after_recycle, 1);
 }
 
 static void recycled(void) {
-  advertising_start();
+  if (atomic_cas(&adv_after_recycle, 1, 0)) {
+    k_work_submit(&adv_work);
+  }
 }
 
 BT_CONN_CB_DEFINE(conn_callbacks) = {
