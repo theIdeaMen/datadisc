@@ -77,6 +77,8 @@ LOG_MODULE_REGISTER(ch201_bench, LOG_LEVEL_INF);
 #define SPEED_OF_SOUND_MPS 343
 #define CAL_PULSE_MS      100
 #define LOCK_TIMEOUT_MS   100
+#define CAL_SETTLE_MS     10
+#define INT_COUNT_MAX     1000
 /* CH201 counts samples in pairs: MAX_RANGE holds half of CH201_GPRSTR_MAX_SAMPLES */
 #define MAX_RANGE_REG_MAX (CH201_GPRSTR_MAX_SAMPLES / 2)
 
@@ -88,6 +90,16 @@ static const struct gpio_dt_spec prog_pin = GPIO_DT_SPEC_GET(PROG_NODE, wakeup_g
 static const struct gpio_dt_spec int_pin = GPIO_DT_SPEC_GET(APP_NODE, irq_gpios);
 
 static uint8_t verify_buf[PROG_XFER_MAX];
+static uint8_t write_buf[PROG_XFER_MAX];
+static struct gpio_callback int_cb;
+static atomic_t int_count;
+
+static void int_isr(const struct device *port, struct gpio_callback *cb, uint32_t pins) {
+  /* A runaway rate would starve the bench thread: stop counting */
+  if (atomic_inc(&int_count) >= INT_COUNT_MAX) {
+    gpio_pin_interrupt_configure_dt(&int_pin, GPIO_INT_DISABLE);
+  }
+}
 
 /* ---- Programming interface (PROG high, address 0x45) ---- */
 
@@ -131,7 +143,9 @@ static int prog_mem_write(uint16_t addr, const uint8_t *data, size_t len) {
     err = i2c_write(i2c, burst, sizeof(burst), PROG_ADDR);
   }
   if (!err) {
-    err = i2c_write(i2c, data, len, PROG_ADDR);
+    /* TWIM DMA can't read flash, and the firmware arrays are const: send from RAM */
+    memcpy(write_buf, data, len);
+    err = i2c_write(i2c, write_buf, len, PROG_ADDR);
   }
   return err;
 }
@@ -277,14 +291,35 @@ static int app_read16(uint8_t reg, uint16_t *val) {
   return err;
 }
 
+/* Reads a write back and warns if it didn't land */
+static void check_write(uint8_t reg, uint16_t val, size_t len, int err) {
+  uint8_t buf[2] = {0};
+  int rerr = app_read(reg, buf, len);
+  uint16_t got = buf[0] | (len == 2 ? buf[1] << 8 : 0);
+
+  if (err || rerr || got != val) {
+    LOG_WRN("Write 0x%02x = %u: err %d, read back %u (err %d)", reg, val, err, got, rerr);
+  }
+}
+
+/*
+ * Application-mode writes carry a byte count before the data (as SonicLib's chdrv_write_byte
+ * does). Without it the chip takes the value as the count and the write doesn't land.
+ */
 static int app_write8(uint8_t reg, uint8_t val) {
-  return i2c_reg_write_byte(i2c, APP_ADDR, reg, val);
+  uint8_t buf[3] = {reg, 1, val};
+  int err = i2c_write(i2c, buf, sizeof(buf), APP_ADDR);
+
+  check_write(reg, val, 1, err);
+  return err;
 }
 
 static int app_write16(uint8_t reg, uint16_t val) {
-  uint8_t buf[3] = {reg, val & 0xFF, val >> 8};
+  uint8_t buf[4] = {reg, 2, val & 0xFF, val >> 8};
+  int err = i2c_write(i2c, buf, sizeof(buf), APP_ADDR);
 
-  return i2c_write(i2c, buf, sizeof(buf), APP_ADDR);
+  check_write(reg, val, 2, err);
+  return err;
 }
 
 static bool wait_for_lock(void) {
@@ -304,20 +339,27 @@ static bool wait_for_lock(void) {
 /* Holds INT high for about CAL_PULSE_MS; returns the measured length in us */
 static uint32_t calibrate_clock(uint16_t *cal_result) {
   uint32_t start, cycles;
+  int level;
 
-  gpio_pin_configure_dt(&int_pin, GPIO_OUTPUT_INACTIVE);
+  /* Input buffer kept connected so the line can be checked at the end of the pulse */
+  gpio_pin_configure_dt(&int_pin, GPIO_OUTPUT_INACTIVE | GPIO_INPUT);
   app_write8(CH201_GPRSTR_REG_CAL_TRIG, 0);
   k_msleep(10);
 
   start = k_cycle_get_32();
   gpio_pin_set_dt(&int_pin, 1);
   k_msleep(CAL_PULSE_MS);
+  level = gpio_pin_get_raw(int_pin.port, int_pin.pin);
   gpio_pin_set_dt(&int_pin, 0);
   cycles = k_cycle_get_32() - start;
+  if (level != 1) {
+    LOG_WRN("INT read %d at the end of the calibration pulse: something holds it low", level);
+  }
 
   k_busy_wait(100);
   gpio_pin_configure_dt(&int_pin, GPIO_INPUT);
 
+  k_msleep(CAL_SETTLE_MS);
   app_read16(CH201_GPRSTR_REG_CAL_RESULT, cal_result);
   return k_cyc_to_us_near32(cycles);
 }
@@ -406,21 +448,37 @@ static void bench_main(void *p1, void *p2, void *p3) {
   LOG_INF("Free-run every %d ms (period %u x %u ticks). Ranges follow:",
           CONFIG_DATADISC_CH201_BENCH_INTERVAL_MS, period, tick_interval);
 
+  uint8_t regs[0x20];
+
+  if (!app_read(0x00, regs, sizeof(regs))) {
+    LOG_HEXDUMP_INF(regs, sizeof(regs), "Registers 0x00-0x1f");
+  }
+
+  /* The firmware raises INT at the end of each measurement: count them */
+  gpio_init_callback(&int_cb, int_isr, BIT(int_pin.pin));
+  gpio_add_callback(int_pin.port, &int_cb);
+  gpio_pin_interrupt_configure_dt(&int_pin, GPIO_INT_EDGE_TO_ACTIVE);
+
   while (true) {
     uint16_t tof = 0, amp = 0;
+    atomic_val_t meas = atomic_clear(&int_count);
     int err = app_read16(CH201_GPRSTR_REG_TOF, &tof);
 
     err |= app_read16(CH201_GPRSTR_REG_AMPLITUDE, &amp);
+    if (meas >= INT_COUNT_MAX) {
+      LOG_WRN("INT fired %ld+ times in %d ms: counting stopped", (long)meas,
+              CONFIG_DATADISC_CH201_BENCH_PRINT_MS);
+    }
     if (err) {
       LOG_WRN("Read failed (%d)", err);
     } else {
       uint32_t r32 = tof_to_range_x32(tof, tof_sf, cal, pulse_us);
 
       if (r32 == 0) {
-        LOG_INF("no target (tof 0x%04x, amplitude %u)", tof, amp);
+        LOG_INF("no target (tof 0x%04x, amplitude %u, %ld INT)", tof, amp, (long)meas);
       } else {
-        LOG_INF("range %u.%u mm (tof %u, amplitude %u)", r32 / 32, (r32 % 32) * 10 / 32, tof,
-                amp);
+        LOG_INF("range %u.%u mm (tof %u, amplitude %u, %ld INT)", r32 / 32, (r32 % 32) * 10 / 32,
+                tof, amp, (long)meas);
       }
     }
     k_msleep(CONFIG_DATADISC_CH201_BENCH_PRINT_MS);
