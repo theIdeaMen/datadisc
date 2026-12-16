@@ -112,6 +112,16 @@ The new app goes into the update slot; after the reset MCUboot swaps it in
 and the app confirms itself once it starts. If it never gets that far,
 MCUboot goes back to the old one at the next reset.
 
+Updates are refused while the DataDisc is logging, while it is still closing
+the last log, and while the storage is being erased: image uploads (every
+chunk), marking an image for test or confirming it, image erases and resets
+all get rc 10 (busy). Retry once the log has ended. Reading the image list
+and the other read-only commands still work. A log can start in the middle of
+an upload; the next chunk then gets rc 10 and the log is recorded normally.
+Running the upload again after the log restarts it (a client that carries on
+from the offset it stopped at resumes instead); the partial image in the update
+slot is harmless until then.
+
 ### Downloading logs over Bluetooth
 
 A paired phone or PC can download `latest.ddl` and `oldest.ddl` with
