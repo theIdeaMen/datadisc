@@ -38,6 +38,20 @@ class ParseTests(unittest.TestCase):
         self.assertAlmostEqual(log.records[1].time_s, 0.0005)
         self.assertAlmostEqual(log.records[2].time_s, 0.01)
 
+    def test_range_records(self):
+        nan = float("nan")
+        data = log_bytes(
+            record(0x4D, 1_000_000, 594.625, 8915.0, 4352.0),
+            record(0x4D, 1_050_000, nan, 312.0, 65535.0),
+        )
+        log = ddl.parse(data)
+        self.assertEqual(log.warnings, [])
+        self.assertEqual([r.sensor for r in log.records], ["range", "range"])
+        self.assertEqual(log.records[0].values, (594.625, 8915.0, 4352.0))
+        self.assertTrue(ddl.math.isnan(log.records[1].values[0]))
+        text = ddl.summary(log)
+        self.assertIn("targets 50%, 595 to 595 mm", text)
+
     def test_empty_log(self):
         log = ddl.parse(log_bytes())
         self.assertTrue(log.complete)

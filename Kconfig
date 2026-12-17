@@ -15,56 +15,74 @@ config APP_LOG_MAX_DURATION_SEC
 	  is ended, in case the idle interrupt never fires. 0 disables the
 	  cutoff, so a log only ends on idle or when storage is full.
 
+menu "CH201 ultrasonic rangefinder"
+
+config DATADISC_CH201_LOG
+	bool "Log CH201 ranges"
+	default y
+	depends on I2C && GPIO && !DATADISC_CH201_BENCH
+	help
+	  Program TDK's GPR-STR firmware into the downward-facing CH201 at
+	  boot and log its range to the ground while logging (sensor id 0x4D
+	  in the .ddl file). The chip measures by itself in free-run mode and
+	  is idle outside a log. Its thread runs below the accelerometer and
+	  magnetometer threads, on its own I2C bus, so it can't delay them.
+
 config DATADISC_CH201_BENCH
 	bool "CH201 bench check"
 	depends on I2C && GPIO
 	help
-	  Bench test for the downward-facing CH201 ultrasonic rangefinder
-	  (src/ch201_bench): 3 s after boot, program TDK's GPR-STR firmware
-	  into it, run it in free-run mode and print ranges over RTT. Off in
-	  normal builds; logging doesn't use the CH201.
+	  Bench test for the CH201 (src/ch201_bench): 3 s after boot, start it
+	  in free-run mode and print ranges over RTT instead of logging them.
 
-if DATADISC_CH201_BENCH
+if DATADISC_CH201_LOG || DATADISC_CH201_BENCH
 
-config DATADISC_CH201_BENCH_MAX_RANGE_MM
+config DATADISC_CH201_MAX_RANGE_MM
 	int "Maximum range, mm"
-	default 3000
+	default 5000
 	range 200 5000
+	help
+	  The chip listens this long after each ping: 5 m takes about 29 ms,
+	  which must fit in the measurement interval.
 
-config DATADISC_CH201_BENCH_INTERVAL_MS
+config DATADISC_CH201_INTERVAL_MS
 	int "Measurement interval, ms"
 	default 50
-	range 10 1000
+	range 35 1000
 
-config DATADISC_CH201_BENCH_STR_SAMPLES
+config DATADISC_CH201_STR_SAMPLES
 	int "Static target rejection range, samples"
 	default 14
 	range 0 255
 	help
 	  GPR-STR hides targets that don't move within this many samples of
-	  the sensor. A bench test looks at a still floor, so keep it to the
-	  firmware's minimum (14), which only filters the transducer's
-	  ringdown.
+	  the sensor (about 17.5 mm per sample). The firmware's minimum, 14
+	  (about 244 mm), only filters the transducer's ringdown; less is
+	  raised to it.
 
-config DATADISC_CH201_BENCH_THRESHOLD
+config DATADISC_CH201_THRESHOLD
 	int "Detection threshold, amplitude"
-	default 0
+	default 1000
 	range 0 65535
 	help
 	  Echo amplitude a target must reach, written to both GPR-STR
 	  thresholds. 0 keeps the firmware's defaults (500 near the sensor,
 	  100 further out), which are low for a bare sensor without an
-	  acoustic coupler: stray echoes then hide the real target.
+	  acoustic coupler: stray echoes then hide the real target. 1000 was
+	  tested on the bench; real ground echoes were 4000 and more.
+
+endif
 
 config DATADISC_CH201_BENCH_PRINT_MS
-	int "Print interval, ms"
+	int "Bench print interval, ms"
 	default 200
 	range 50 5000
+	depends on DATADISC_CH201_BENCH
 	help
 	  The RTT log buffer is small, so print less often than the chip
 	  measures.
 
-endif
+endmenu
 
 choice
 	prompt "Storage and file system type used by the application"
