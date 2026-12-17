@@ -77,6 +77,35 @@ python3 tools/ddl_decode.py latest.ddl -o latest.csv
 
 - `--split` writes one CSV per sensor (`latest_accel_alpha.csv`, ...).
 - `--summary` prints sample counts, duration and rates instead.
+- `--calibration cal.json` corrects the accelerometers and magnetometer (see
+  below).
+
+Accelerometers are in m/s², the magnetometer in µT, and the CH201 range in mm.
+
+### Calibrating the sensors
+
+Each board's accelerometers are off by a few percent, and the magnetometer
+picks up fields from the board itself. To calibrate, record one log:
+
+1. Double-tap to start logging.
+2. Hold the disc still for 3–5 s in each of at least 7 orientations: face up,
+   face down, on its edge four ways (a quarter turn between each, so every
+   part of the rim takes a turn at the bottom), and one or two tilted. Holding
+   it by hand is fine; keep its angle steady. Move it between holds. Don't
+   stay still for more than about 7 s, or the log ends. If gravity never
+   pointed both ways along an axis, the tool fits only the biases and warns.
+3. Away from metal, slowly turn it through every direction for 20–30 s.
+4. Put it down and let the log end.
+
+Then:
+
+```bash
+python3 tools/ddl_calibrate.py latest.ddl -o datadisc-cal.json
+python3 tools/ddl_decode.py throw.ddl --calibration datadisc-cal.json -o throw.csv
+```
+
+The calibration file also holds the rotations from accel beta's and the
+magnetometer's axes to accel alpha's, and the local field inclination.
 
 The file format is documented at the top of `tools/ddl_decode.py`. Run the
 decoder's tests with `python3 -m unittest discover tools`.

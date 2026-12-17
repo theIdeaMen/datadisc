@@ -17,7 +17,8 @@ Each record:
     6       4*n   values       n = (length - 6) / 4 float32 values (x, y, z)
 
 Sensor records are 18 bytes (3 floats). Accelerometer values are in m/s^2 and
-magnetometer values in gauss, as reported by the Zephyr sensor API.
+magnetometer values in microtesla (the BM1422 driver reports uT, not the
+Zephyr API's usual gauss; the Earth's field is 25-65 uT).
 
 Range records hold x = one-way distance to the nearest echo in mm (NaN when
 nothing crossed the threshold), y = echo amplitude and z = the raw time of
@@ -35,6 +36,10 @@ Usage:
     python3 ddl_decode.py latest.ddl -o latest.csv   # CSV to a file
     python3 ddl_decode.py latest.ddl --split         # one CSV per sensor
     python3 ddl_decode.py latest.ddl --summary       # counts, duration, rates
+    python3 ddl_decode.py latest.ddl --calibration cal.json -o latest.csv
+
+--calibration applies a calibration from ddl_calibrate.py to the
+accelerometer and magnetometer values (each in its own sensor's frame).
 
 Only the Python standard library is needed.
 """
@@ -43,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import math
 import struct
 import sys
@@ -58,7 +64,7 @@ TIMESTAMP_WRAP = 1 << 32
 SENSORS = {
     0x1A: ("accel_alpha", "m/s^2"),
     0x2B: ("accel_beta", "m/s^2"),
-    0x3C: ("magn", "gauss"),
+    0x3C: ("magn", "uT"),
     0x4D: ("range", "mm"),
 }
 
@@ -158,6 +164,23 @@ def read(path: str | Path) -> DDLLog:
     return parse(Path(path).read_bytes())
 
 
+def apply_calibration(log: DDLLog, cal: dict) -> None:
+    """Correct accelerometer and magnetometer values in place (see ddl_calibrate.py).
+
+    Accelerometers: scale * (raw - bias), per axis. Magnetometer:
+    matrix @ (raw - offset). Values stay in each sensor's own axes.
+    """
+    for r in log.records:
+        p = cal.get(r.sensor)
+        if not p or len(r.values) != 3:
+            continue
+        if r.sensor == "magn":
+            d = [v - o for v, o in zip(r.values, p["offset"])]
+            r.values = tuple(sum(m * x for m, x in zip(row, d)) for row in p["matrix"])
+        else:
+            r.values = tuple(s * (v - b) for v, s, b in zip(r.values, p["scale"], p["bias"]))
+
+
 def write_csv(records: Iterable[Record], out: TextIO) -> None:
     """Write records as CSV: time_s, timestamp_us, sensor, x, y, z."""
     writer = csv.writer(out, lineterminator="\n")
@@ -215,6 +238,9 @@ def main(argv: list[str] | None = None) -> int:
         help="write one CSV per sensor next to the input (or the -o path)",
     )
     ap.add_argument("--summary", action="store_true", help="print a summary instead of CSV")
+    ap.add_argument(
+        "--calibration", type=Path, help="calibration JSON from ddl_calibrate.py to apply"
+    )
     args = ap.parse_args(argv)
 
     try:
@@ -222,6 +248,12 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, DDLError) as e:
         print(f"error: {args.file}: {e}", file=sys.stderr)
         return 1
+    if args.calibration:
+        try:
+            apply_calibration(log, json.loads(args.calibration.read_text()))
+        except (OSError, ValueError, KeyError) as e:
+            print(f"error: {args.calibration}: {e}", file=sys.stderr)
+            return 1
 
     if args.summary:
         print(summary(log))
