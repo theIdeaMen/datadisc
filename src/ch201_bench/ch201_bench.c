@@ -432,10 +432,26 @@ static void bench_main(void *p1, void *p2, void *p3) {
 
   // Static target rejection would hide the floor at a fixed height
   app_read8(CH201_GPRSTR_REG_STAT_RANGE, &str_range);
-  app_write8(CH201_GPRSTR_REG_STAT_RANGE, CONFIG_DATADISC_CH201_BENCH_STR_SAMPLES);
-  LOG_INF("Max range %d mm -> register %u (low-gain rx %u); static rejection range %u -> %u",
+  // The register holds half the sample count, as in SonicLib's set_static_range
+  uint8_t str_reg = MAX(CONFIG_DATADISC_CH201_BENCH_STR_SAMPLES, CH201_GPRSTR_MIN_STR_SAMPLES) / 2;
+  app_write8(CH201_GPRSTR_REG_STAT_RANGE, str_reg);
+  app_write8(CH201_GPRSTR_REG_STAT_COEFF, CH201_GPRSTR_STAT_COEFF_DEFAULT);
+  LOG_INF("Max range %d mm -> register %u (low-gain rx %u); static rejection register %u -> %u "
+          "(%u samples, about %u mm)",
           CONFIG_DATADISC_CH201_BENCH_MAX_RANGE_MM, max_range, rxlen, str_range,
-          CONFIG_DATADISC_CH201_BENCH_STR_SAMPLES);
+          str_reg, str_reg * 2,
+          str_reg * CONFIG_DATADISC_CH201_BENCH_MAX_RANGE_MM / max_range);
+
+  uint16_t th0 = 0, th1 = 0;
+  app_read16(CH201_GPRSTR_REG_THRESH_0, &th0);
+  app_read16(CH201_GPRSTR_REG_THRESH_1, &th1);
+  if (CONFIG_DATADISC_CH201_BENCH_THRESHOLD > 0) {
+    app_write16(CH201_GPRSTR_REG_THRESH_0, CONFIG_DATADISC_CH201_BENCH_THRESHOLD);
+    app_write16(CH201_GPRSTR_REG_THRESH_1, CONFIG_DATADISC_CH201_BENCH_THRESHOLD);
+    LOG_INF("Thresholds %u/%u -> %d", th0, th1, CONFIG_DATADISC_CH201_BENCH_THRESHOLD);
+  } else {
+    LOG_INF("Thresholds %u/%u (firmware defaults)", th0, th1);
+  }
 
   // Free-run interval in RTC ticks, split into PERIOD x TICK_INTERVAL
   uint32_t ticks = (uint64_t)cal * CONFIG_DATADISC_CH201_BENCH_INTERVAL_MS * 1000 / pulse_us;
