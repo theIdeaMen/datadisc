@@ -46,6 +46,16 @@ config DATADISC_CH201_BENCH_STR_SAMPLES
 	  firmware's minimum (14), which only filters the transducer's
 	  ringdown.
 
+config DATADISC_CH201_BENCH_THRESHOLD
+	int "Detection threshold, amplitude"
+	default 0
+	range 0 65535
+	help
+	  Echo amplitude a target must reach, written to both GPR-STR
+	  thresholds. 0 keeps the firmware's defaults (500 near the sensor,
+	  100 further out), which are low for a bare sensor without an
+	  acoustic coupler: stray echoes then hide the real target.
+
 config DATADISC_CH201_BENCH_PRINT_MS
 	int "Print interval, ms"
 	default 200
