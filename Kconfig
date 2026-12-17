@@ -6,6 +6,16 @@ config APP_WIPE_STORAGE
 	help
 	  Use this to force an existing file system to be created.
 
+config DATADISC_IDLE_TIMEOUT_MS
+	int "Stillness that ends a log, in milliseconds"
+	default 9000
+	range 2000 120000
+	help
+	  A log ends once both accelerometers have been still for this long,
+	  judged in half-second windows. A disc lying on a table or the ground
+	  is still; one held in the hand or spinning is not. The KX134's own
+	  back-to-sleep detector stays on as a slower backup (CONFIG_KX134_BTSC).
+
 config APP_LOG_MAX_DURATION_SEC
 	int "Maximum length of one log, in seconds"
 	default 600

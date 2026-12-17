@@ -618,7 +618,7 @@ uint8_t kx134_get_kconfig_cntl3(void) {
     otdt_odr = KX134_OTDT_1600HZ;
   #endif
 
-  #ifdef CONFIG_KX134_OWUF_ODR_12HZ5
+  #ifdef CONFIG_KX134_OWUF_ODR_0HZ781
     owuf_odr = KX134_OWUF_0HZ781;
   #elif CONFIG_KX134_OWUF_ODR_1HZ563
     owuf_odr = KX134_OWUF_1HZ563;
@@ -645,7 +645,7 @@ return (KX134_CNTL3_TILT_ODR_MODE(otp_odr) |
 uint8_t kx134_get_kconfig_cntl4(void) {
   enum kx134_obts obts_odr = KX134_OBTS_0HZ781;
 
-  #ifdef CONFIG_KX134_OBTS_ODR_12HZ5
+  #ifdef CONFIG_KX134_OBTS_ODR_0HZ781
     obts_odr = KX134_OBTS_0HZ781;
   #elif CONFIG_KX134_OBTS_ODR_1HZ563
     obts_odr = KX134_OBTS_1HZ563;
