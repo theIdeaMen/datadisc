@@ -50,6 +50,9 @@
 #include "kx134.h"
 #include "bm1422.h"
 #include "log_download.h"
+#if CONFIG_DATADISC_CH201_LOG
+#include "ch201_dev.h"
+#endif
 
 LOG_MODULE_REGISTER(main, CONFIG_LOG_DEFAULT_LEVEL);
 
@@ -151,8 +154,8 @@ K_MSGQ_DEFINE(datalog_msgq, sizeof(datalog_msgq_item_t), 5000, 4);
  * Samples dropped during the current log because the queues were full,
  * per sensor. Reset when a log starts, reported when it closes.
  */
-enum { SRC_ACCEL_ALPHA, SRC_ACCEL_BETA, SRC_MAGN, SRC_COUNT };
-static const char *const src_names[SRC_COUNT] = {"accel alpha", "accel beta", "magn"};
+enum { SRC_ACCEL_ALPHA, SRC_ACCEL_BETA, SRC_MAGN, SRC_RANGE, SRC_COUNT };
+static const char *const src_names[SRC_COUNT] = {"accel alpha", "accel beta", "magn", "range"};
 static atomic_t dropped_samples[SRC_COUNT];
 
 /*
@@ -1238,6 +1241,128 @@ K_THREAD_DEFINE(magn_id, STACKSIZE, magn_thread,
 
 
 /********************************************
+ * Rangefinder (CH201, facing down)
+ ********************************************/
+/*
+ * The CH201 measures by itself in free-run mode, every
+ * CONFIG_DATADISC_CH201_INTERVAL_MS, and pulses INT when a measurement is
+ * done. The interrupt only takes the time and wakes this thread, which reads
+ * the result over the CH201's own I2C bus (i2c3: nothing else is on it). The
+ * thread runs below the accelerometer and magnetometer threads, so it can't
+ * delay their samples, and its records go through the same queue: if the
+ * writer falls behind, ranges are dropped and counted like other samples.
+ *
+ * Each record: x = range in mm (SonicLib's conversion, uncorrected; NaN for
+ * no target), y = echo amplitude, z = raw time of flight. The timestamp is
+ * when INT fired, at the end of the chip's listening window.
+ *
+ * The chip is programmed once at boot and is idle outside a log.
+ */
+#if CONFIG_DATADISC_CH201_LOG
+
+#define RANGE_ID 0x4D
+/* INT faster than this is a fault (e.g. a stuck or noisy line), not a measurement */
+#define RANGE_INT_MIN_US 5000
+#define RANGE_INT_FAST_MAX 20
+
+K_SEM_DEFINE(range_sem, 0, 1);
+static atomic_t range_want_on;
+static atomic_t range_int_pending;
+static atomic_t range_int_us;
+static atomic_t range_int_fault;
+static struct gpio_callback range_int_cb;
+
+static void range_int_isr(const struct device *port, struct gpio_callback *cb, uint32_t pins) {
+  static uint32_t prev_us;
+  static uint8_t fast;
+  uint32_t now = uptime_get_us();
+
+  // Never let a misbehaving line take CPU time from the other sensors
+  if (now - prev_us < RANGE_INT_MIN_US) {
+    if (++fast > RANGE_INT_FAST_MAX) {
+      gpio_pin_interrupt_configure_dt(ch201_dev_int_pin(), GPIO_INT_DISABLE);
+      atomic_set(&range_int_fault, 1);
+    }
+  } else {
+    fast = 0;
+  }
+  prev_us = now;
+
+  atomic_set(&range_int_us, now);
+  atomic_set(&range_int_pending, 1);
+  k_sem_give(&range_sem);
+}
+
+/* Called by set_state(): measure only while logging */
+static void range_logging(bool on) {
+  atomic_set(&range_want_on, on);
+  k_sem_give(&range_sem);
+}
+
+void range_thread(void *p1, void *p2, void *p3) {
+
+  wait_for_init();
+
+  const struct gpio_dt_spec *int_pin = ch201_dev_int_pin();
+  datalog_msgq_item_t msgq_item;
+  bool on = false;
+
+  if (ch201_dev_init()) {
+    LOG_ERR("CH201 start-up failed: ranges won't be logged");
+    return;
+  }
+
+  gpio_init_callback(&range_int_cb, range_int_isr, BIT(int_pin->pin));
+  gpio_add_callback(int_pin->port, &range_int_cb);
+  gpio_pin_interrupt_configure_dt(int_pin, GPIO_INT_EDGE_TO_ACTIVE);
+
+  msgq_item.id = RANGE_ID;
+  msgq_item.length = 18; // Number of bytes saved to log
+
+  while (1) {
+
+    k_sem_take(&range_sem, K_FOREVER);
+
+    bool want = atomic_get(&range_want_on);
+
+    if (want != on) {
+      if (ch201_dev_freerun(want) == 0) {
+        on = want;
+      } else {
+        LOG_WRN("Could not %s the CH201", want ? "start" : "stop");
+      }
+      if (on && atomic_clear(&range_int_fault)) {
+        LOG_WRN("CH201 INT was too fast and had been turned off");
+        gpio_pin_interrupt_configure_dt(int_pin, GPIO_INT_EDGE_TO_ACTIVE);
+      }
+    }
+
+    if (atomic_clear(&range_int_pending) && on && get_state() == LOG) {
+      uint16_t tof, amplitude;
+
+      if (ch201_dev_read(&tof, &amplitude) == 0) {
+        msgq_item.timestamp = (uint32_t)atomic_get(&range_int_us);
+        msgq_item.data_x = ch201_dev_range_mm(tof);
+        msgq_item.data_y = amplitude;
+        msgq_item.data_z = tof;
+        queue_sample(&msgq_item, SRC_RANGE);
+      }
+    }
+  }
+}
+
+// Below the sensor threads (PRIORITY), above the flash writer (PRIORITY+2)
+K_THREAD_DEFINE(range_id, STACKSIZE, range_thread,
+    NULL, NULL, NULL, PRIORITY+1, 0, TDELAY);
+
+#else
+static void range_logging(bool on) {
+  ARG_UNUSED(on);
+}
+#endif /* CONFIG_DATADISC_CH201_LOG */
+
+
+/********************************************
  * Thread for crunching data during runtime
  ********************************************/
 void runtime_compute_thread(void *p1, void *p2, void *p3) {
@@ -1261,6 +1386,7 @@ void runtime_compute_thread(void *p1, void *p2, void *p3) {
     case 0x1A:
     case 0x2B:
     case 0x3C:
+    case 0x4D:
       break;
 
     case 0xFF:
@@ -1661,8 +1787,10 @@ static void set_state(Machine_State new_state) {
   // Sample only while logging
   if (new_state == LOG) {
     sensors_drdy_enable(true);
+    range_logging(true);
   } else if (old_state == LOG) {
     sensors_drdy_enable(false);
+    range_logging(false);
   }
 
   atomic_set(&datadisc_state, new_state);

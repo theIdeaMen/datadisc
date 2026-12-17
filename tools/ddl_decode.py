@@ -11,12 +11,21 @@ Each record:
 
     offset  size  field
     0       1     length       total record length in bytes, including this byte
-    1       1     sensor id    0x1A accel alpha, 0x2B accel beta, 0x3C magnetometer
+    1       1     sensor id    0x1A accel alpha, 0x2B accel beta, 0x3C magnetometer,
+                               0x4D range (CH201, facing down)
     2       4     timestamp    uint32, microseconds since boot (wraps every ~71.6 min)
     6       4*n   values       n = (length - 6) / 4 float32 values (x, y, z)
 
 Sensor records are 18 bytes (3 floats). Accelerometer values are in m/s^2 and
 magnetometer values in gauss, as reported by the Zephyr sensor API.
+
+Range records hold x = one-way distance to the nearest echo in mm (NaN when
+nothing crossed the threshold), y = echo amplitude and z = the raw time of
+flight. The distance is SonicLib's conversion, not corrected. A bench check
+of a bare sensor against a tape measure (210 to 1416 mm) gave
+true_mm ~= 1.032 * x - 67, with readings in steps of about 17.5 mm; treat it
+as a starting point, not a calibration. The timestamp is the end of the
+chip's listening window, up to about 30 ms after the ping.
 
 A file without the footer was cut off (for example by a power loss); everything
 up to the last complete record is still decoded.
@@ -34,6 +43,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import math
 import struct
 import sys
 from dataclasses import dataclass, field
@@ -49,7 +59,10 @@ SENSORS = {
     0x1A: ("accel_alpha", "m/s^2"),
     0x2B: ("accel_beta", "m/s^2"),
     0x3C: ("magn", "gauss"),
+    0x4D: ("range", "mm"),
 }
+
+RANGE_ID = 0x4D
 
 AXES = ("x", "y", "z")
 
@@ -178,11 +191,15 @@ def summary(log: DDLLog) -> str:
         span = recs[-1].time_s - recs[0].time_s
         rate = f"{(len(recs) - 1) / span:.1f} Hz" if span > 0 else "n/a"
         unit = SENSORS.get(recs[0].sensor_id, ("", ""))[1]
-        peak = max(sum(v * v for v in r.values) ** 0.5 for r in recs)
-        lines.append(
-            f"  {name:<12} {len(recs):>8} samples  avg rate {rate:>10}  "
-            f"peak magnitude {peak:.3g} {unit}"
-        )
+        if recs[0].sensor_id == RANGE_ID:
+            hits = [r.values[0] for r in recs if r.values and not math.isnan(r.values[0])]
+            detail = f"targets {100 * len(hits) / len(recs):.0f}%"
+            if hits:
+                detail += f", {min(hits):.0f} to {max(hits):.0f} {unit}"
+        else:
+            peak = max(sum(v * v for v in r.values) ** 0.5 for r in recs)
+            detail = f"peak magnitude {peak:.3g} {unit}"
+        lines.append(f"  {name:<12} {len(recs):>8} samples  avg rate {rate:>10}  {detail}")
     for w in log.warnings:
         lines.append(f"warning: {w}")
     return "\n".join(lines)
