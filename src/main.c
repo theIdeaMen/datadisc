@@ -19,6 +19,7 @@
 #include <zephyr/logging/log.h>
 #include <zephyr/logging/log_ctrl.h>
 #include <zephyr/sys/util.h>
+#include <string.h>
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/reboot.h>
 #include <zephyr/shell/shell.h>
@@ -913,6 +914,111 @@ K_SEM_DEFINE(sem_accel_alpha_tap, 0, 1);
 K_SEM_DEFINE(sem_accel_beta_drdy, 0, 1);
 K_SEM_DEFINE(sem_accel_beta_idle, 0, 1);
 
+/*
+ * Idle detection: a log ends once both accelerometers have been still for
+ * CONFIG_DATADISC_IDLE_TIMEOUT_MS. Each accelerometer thread feeds every
+ * sample it reads (before the calm-period thinning) into its own detector.
+ * Samples are summed over STILL_WINDOW_US windows; a window is still when
+ * the noise on every axis is small and its mean hardly differs from the last
+ * window's. Lying on a table or the ground is still; a disc held in the hand
+ * trembles too much to stay still for long, and a spinning disc never is.
+ *
+ * The KX134's own back-to-sleep detector (accel_beta_idle_thread) stays on
+ * as a backup with a longer delay: on its own it restarts its count at
+ * random on a disc lying still, so its delay varies from log to log.
+ */
+#define STILL_WINDOW_US 500000u
+#define STILL_MIN_SAMPLES 10
+#define STILL_STD_MAX 0.35f /* m/s^2 per axis; lying still 0.15-0.25, hand-held 0.3-1.1 */
+#define STILL_STEP_MAX 0.3f /* m/s^2 between window means */
+#define STILL_GAP_US 100000u /* a longer gap between samples means a new log */
+
+struct still_detector {
+  uint32_t window_start;
+  uint32_t last_time;
+  uint32_t still_us;
+  uint16_t n;
+  bool have_prev;
+  float origin[3]; /* first sample of the window, subtracted for precision */
+  float sum[3];
+  float sum_sq[3];
+  float prev_mean[3];
+};
+
+/* Still time of each accelerometer in the current log, ms */
+static atomic_t still_ms[2];
+static atomic_t idle_stop_posted;
+
+/* Called by main() as a log starts */
+static void still_detection_reset(void) {
+  atomic_set(&still_ms[0], 0);
+  atomic_set(&still_ms[1], 0);
+  atomic_set(&idle_stop_posted, 0);
+}
+
+static void still_window_begin(struct still_detector *d, uint32_t t, const float v[3]) {
+  d->window_start = t;
+  d->n = 0;
+  for (int i = 0; i < 3; i++) {
+    d->origin[i] = v[i];
+    d->sum[i] = 0.0f;
+    d->sum_sq[i] = 0.0f;
+  }
+}
+
+static void still_update(struct still_detector *d, int which, const datalog_msgq_item_t *item) {
+  const float v[3] = {item->data_x, item->data_y, item->data_z};
+  uint32_t t = item->timestamp;
+
+  if (d->n == 0 || t - d->last_time > STILL_GAP_US) {
+    /* First sample of a log */
+    d->still_us = 0;
+    d->have_prev = false;
+    still_window_begin(d, t, v);
+  } else if (t - d->window_start >= STILL_WINDOW_US) {
+    if (d->n >= STILL_MIN_SAMPLES) {
+      float mean[3];
+      float std_max = 0.0f;
+      float step_sq = 0.0f;
+
+      for (int i = 0; i < 3; i++) {
+        float m = d->sum[i] / d->n;
+        float var = d->sum_sq[i] / d->n - m * m;
+        float sd = var > 0.0f ? sqrtf(var) : 0.0f;
+
+        std_max = MAX(std_max, sd);
+        mean[i] = d->origin[i] + m;
+        step_sq += (mean[i] - d->prev_mean[i]) * (mean[i] - d->prev_mean[i]);
+      }
+
+      bool still = std_max <= STILL_STD_MAX &&
+                   (!d->have_prev || step_sq <= STILL_STEP_MAX * STILL_STEP_MAX);
+
+      d->still_us = still ? d->still_us + (t - d->window_start) : 0;
+      memcpy(d->prev_mean, mean, sizeof(mean));
+      d->have_prev = true;
+      atomic_set(&still_ms[which], d->still_us / 1000);
+
+      long other = atomic_get(&still_ms[!which]);
+      long both = MIN((long)(d->still_us / 1000), other);
+
+      if (both >= CONFIG_DATADISC_IDLE_TIMEOUT_MS && atomic_cas(&idle_stop_posted, 0, 1)) {
+        LOG_INF("Still for %ld ms, ending the log", both);
+        post_event(EVT_STOP_LOG, IDLE);
+      }
+    }
+    still_window_begin(d, t, v);
+  }
+
+  d->last_time = t;
+  d->n++;
+  for (int i = 0; i < 3; i++) {
+    float x = v[i] - d->origin[i];
+    d->sum[i] += x;
+    d->sum_sq[i] += x * x;
+  }
+}
+
 void accel_alpha_drdy_trigger_handler(const struct device *dev, const struct sensor_trigger *trigger) {
 
   ARG_UNUSED(trigger);
@@ -943,6 +1049,8 @@ void accel_alpha_drdy_thread(void *p1, void *p2, void *p3) {
   jerk_help.prev_time = 0;
 
   uint32_t prev_time = 0;
+
+  static struct still_detector still;
 
   if (!device_is_ready(dev)) {
     LOG_ERR("Device %s is not ready", (dev->name));
@@ -983,6 +1091,8 @@ void accel_alpha_drdy_thread(void *p1, void *p2, void *p3) {
         // Only save every 10th sample now
         sample_mod = 10;
       }
+
+      still_update(&still, 0, &msgq_item);
 
       /* send data to consumers */
       if (sample_counter % sample_mod == 0) {
@@ -1077,6 +1187,8 @@ void accel_beta_drdy_thread(void *p1, void *p2, void *p3) {
 
   uint32_t prev_time = 0;
 
+  static struct still_detector still;
+
   if (!device_is_ready(dev)) {
     LOG_ERR("Device %s is not ready", (dev->name));
     return;
@@ -1116,6 +1228,8 @@ void accel_beta_drdy_thread(void *p1, void *p2, void *p3) {
         // Only save every 10th sample now
         sample_mod = 10;
       }
+
+      still_update(&still, 1, &msgq_item);
 
       /* send data to consumers */
       if (sample_counter % sample_mod == 0) {
@@ -1979,6 +2093,7 @@ int main(void) {
       }
       writer_busy = true;
       log_download_set_busy(true);
+      still_detection_reset();
       set_state(LOG);
       k_sem_give(&log_start_sem);
       break;
