@@ -772,6 +772,14 @@ struct led_step {
   uint16_t ms;
 };
 
+/*
+ * Set once the disc has been held steady for CONFIG_DATADISC_START_STILL_MS
+ * in the current log (see still_update()). Until then the LED is solid, so
+ * the thrower can see the log has the still start that reconstructing the
+ * flight needs; after it, the LED shows the normal logging pattern.
+ */
+static atomic_t start_still_done;
+
 /* IDLE: one dim, slow pulse every 5 s */
 static const struct led_step idle_pattern[] = {
   {MAX_BRIGHTNESS / 3, 300}, {0, 4700},
@@ -861,7 +869,12 @@ void led_control_thread(void *p1, void *p2, void *p3) {
       break;
 
     case LOG:
-      level = pattern_level(log_pattern, ARRAY_SIZE(log_pattern), now, &wait_ms);
+      if (!atomic_get(&start_still_done)) {
+        level = MAX_BRIGHTNESS;  /* solid until the still start is logged */
+        wait_ms = -1;
+      } else {
+        level = pattern_level(log_pattern, ARRAY_SIZE(log_pattern), now, &wait_ms);
+      }
       break;
 
     case ERASE:
@@ -923,6 +936,12 @@ K_SEM_DEFINE(sem_accel_beta_idle, 0, 1);
  * window's. Lying on a table or the ground is still; a disc held in the hand
  * trembles too much to stay still for long, and a spinning disc never is.
  *
+ * The same windows also mark the still start of a log: once both have been
+ * steady for CONFIG_DATADISC_START_STILL_MS, start_still_done is set and the
+ * LED switches from solid to the logging pattern. Steady is looser than
+ * still, because the disc is in the thrower's hand: tremor is allowed, but
+ * the mean (the direction of gravity) must stay put.
+ *
  * The KX134's own back-to-sleep detector (accel_beta_idle_thread) stays on
  * as a backup with a longer delay: on its own it restarts its count at
  * random on a disc lying still, so its delay varies from log to log.
@@ -932,11 +951,14 @@ K_SEM_DEFINE(sem_accel_beta_idle, 0, 1);
 #define STILL_STD_MAX 0.35f /* m/s^2 per axis; lying still 0.15-0.25, hand-held 0.3-1.1 */
 #define STILL_STEP_MAX 0.3f /* m/s^2 between window means */
 #define STILL_GAP_US 100000u /* a longer gap between samples means a new log */
+#define STEADY_STD_MAX 1.2f  /* m/s^2 per axis; hand tremor is up to ~1.1 */
+#define STEADY_STEP_MAX 0.4f /* m/s^2 between window means, about 2 degrees */
 
 struct still_detector {
   uint32_t window_start;
   uint32_t last_time;
   uint32_t still_us;
+  uint32_t steady_us;
   uint16_t n;
   bool have_prev;
   float origin[3]; /* first sample of the window, subtracted for precision */
@@ -945,15 +967,19 @@ struct still_detector {
   float prev_mean[3];
 };
 
-/* Still time of each accelerometer in the current log, ms */
+/* Still and steady time of each accelerometer in the current log, ms */
 static atomic_t still_ms[2];
+static atomic_t steady_ms[2];
 static atomic_t idle_stop_posted;
 
 /* Called by main() as a log starts */
 static void still_detection_reset(void) {
   atomic_set(&still_ms[0], 0);
   atomic_set(&still_ms[1], 0);
+  atomic_set(&steady_ms[0], 0);
+  atomic_set(&steady_ms[1], 0);
   atomic_set(&idle_stop_posted, 0);
+  atomic_set(&start_still_done, 0);
 }
 
 static void still_window_begin(struct still_detector *d, uint32_t t, const float v[3]) {
@@ -973,6 +999,7 @@ static void still_update(struct still_detector *d, int which, const datalog_msgq
   if (d->n == 0 || t - d->last_time > STILL_GAP_US) {
     /* First sample of a log */
     d->still_us = 0;
+    d->steady_us = 0;
     d->have_prev = false;
     still_window_begin(d, t, v);
   } else if (t - d->window_start >= STILL_WINDOW_US) {
@@ -994,10 +1021,22 @@ static void still_update(struct still_detector *d, int which, const datalog_msgq
       bool still = std_max <= STILL_STD_MAX &&
                    (!d->have_prev || step_sq <= STILL_STEP_MAX * STILL_STEP_MAX);
 
+      bool steady = std_max <= STEADY_STD_MAX &&
+                    (!d->have_prev || step_sq <= STEADY_STEP_MAX * STEADY_STEP_MAX);
+
       d->still_us = still ? d->still_us + (t - d->window_start) : 0;
+      d->steady_us = steady ? d->steady_us + (t - d->window_start) : 0;
       memcpy(d->prev_mean, mean, sizeof(mean));
       d->have_prev = true;
       atomic_set(&still_ms[which], d->still_us / 1000);
+      atomic_set(&steady_ms[which], d->steady_us / 1000);
+
+      long steady_both = MIN((long)(d->steady_us / 1000), (long)atomic_get(&steady_ms[!which]));
+
+      if (steady_both >= CONFIG_DATADISC_START_STILL_MS && atomic_cas(&start_still_done, 0, 1)) {
+        LOG_INF("Still start logged (%ld ms steady)", steady_both);
+        k_sem_give(&led_wake_sem);
+      }
 
       long other = atomic_get(&still_ms[!which]);
       long both = MIN((long)(d->still_us / 1000), other);

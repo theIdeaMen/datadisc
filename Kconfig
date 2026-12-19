@@ -16,6 +16,16 @@ config DATADISC_IDLE_TIMEOUT_MS
 	  is still; one held in the hand or spinning is not. The KX134's own
 	  back-to-sleep detector stays on as a slower backup (CONFIG_KX134_BTSC).
 
+config DATADISC_START_STILL_MS
+	int "Steady hold that a log needs before the throw, in milliseconds"
+	default 1000
+	range 500 10000
+	help
+	  After a double tap the LED stays solid until both accelerometers
+	  have been held steady this long (hand tremor allowed, but the
+	  disc's angle must stay put), then shows the logging pattern. Flight
+	  reconstruction needs that still start to find the disc's attitude.
+
 config APP_LOG_MAX_DURATION_SEC
 	int "Maximum length of one log, in seconds"
 	default 600
