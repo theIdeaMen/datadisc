@@ -11,7 +11,10 @@ pooled.
 
 Recording
 ---------
-Double-tap to start a log, then:
+Before recording, copy any logs you want to keep off the drive and delete
+latest.ddl and oldest.ddl. The log chip holds 4 MB and the previous log stays
+on it as oldest.ddl; a calibration takes about 3 MB (2 minutes), and if the
+drive fills, the log stops early. Double-tap to start a log, then:
 
 1. Accelerometers: hold the disc still in at least 7 different orientations,
    about 3-5 s each: flat face up, face down, on its edge four ways (a quarter
@@ -25,6 +28,8 @@ Double-tap to start a log, then:
    (figure-eights, rolls, flips), away from metal: desks with steel frames,
    laptops and phones distort the field.
 3. Put it down and let the log end by itself.
+4. Copy latest.ddl off the drive and delete it there. Otherwise it becomes
+   oldest.ddl and leaves the next log only about 1 MB (about 40 s).
 
 Models
 ------
