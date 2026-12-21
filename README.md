@@ -87,15 +87,21 @@ Accelerometers are in m/s², the magnetometer in µT, and the CH201 range in mm.
 Each board's accelerometers are off by a few percent, and the magnetometer
 picks up fields from the board itself. To calibrate, record one log:
 
-1. Double-tap to start logging.
-2. Hold the disc still for 3–5 s in each of at least 7 orientations: face up,
+1. Copy any logs you want to keep off the drive, then delete `latest.ddl`
+   and `oldest.ddl`. The log chip holds 4 MB, and the previous log stays on
+   it as `oldest.ddl`, leaving the new log only what's left. A calibration
+   takes about 3 MB (2 minutes); if the drive fills, the log stops early.
+2. Double-tap to start logging.
+3. Hold the disc still for 3–5 s in each of at least 7 orientations: face up,
    face down, on its edge four ways (a quarter turn between each, so every
    part of the rim takes a turn at the bottom), and one or two tilted. Holding
    it by hand is fine; keep its angle steady. Move it between holds. Don't
    stay still for more than about 7 s, or the log ends. If gravity never
    pointed both ways along an axis, the tool fits only the biases and warns.
-3. Away from metal, slowly turn it through every direction for 20–30 s.
-4. Put it down and let the log end.
+4. Away from metal, slowly turn it through every direction for 20–30 s.
+5. Put it down and let the log end.
+6. Copy `latest.ddl` off the drive, then delete it. Otherwise it becomes
+   `oldest.ddl` and leaves the next log only about 1 MB (about 40 s).
 
 Then:
 
